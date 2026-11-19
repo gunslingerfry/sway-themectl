@@ -1,0 +1,43 @@
+schema = 1
+name = "dawn"
+description = "Dawn: a light theme for sway window borders, GTK, mako, and shell scripts."
+extends = ""
+
+[[requires]]
+name = "sway"
+note = "the compositor these themes are for"
+
+[[requires]]
+name = "gsettings"
+note = "switches GTK applications between light and dark"
+hint = "it comes with GLib"
+
+[[optional]]
+name = "mako"
+note = "notification popups"
+hint = "install mako to get themed notifications"
+
+# Your sway config includes these two files from ~/.config/themes/active/.
+[sway]
+vars = "sway/vars.conf"
+theme = "sway/theme.conf"
+
+# GTK rewrites settings.ini when you change settings in a GUI, so it is a copy, not a link.
+[[copy]]
+src = "generated/gtk-settings.ini"
+dest = "~/.config/gtk-3.0/settings.ini"
+
+[[link]]
+src = "generated/mako.conf"
+dest = "~/.config/mako/config"
+needs = "mako"
+
+[[process]]
+name = "mako"
+start = ["mako"]
+stop = ["pkill", "-x", "mako"]
+reload = ["makoctl", "reload"]
+needs = "mako"
+
+[gsettings."org.gnome.desktop.interface"]
+color-scheme = "prefer-light"

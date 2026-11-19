@@ -1,0 +1,110 @@
+"""The command line: names, usage errors, manifest errors, list and current, status, and the script itself."""
+
+import os
+import subprocess
+import sys
+import unittest
+from pathlib import Path
+
+from fixture import TOOL, ToolCase
+
+COMMANDS = ("list", "current", "status", "check", "apply", "start", "stop", "rollback", "new", "build", "pick")
+
+
+class NameTests(ToolCase):
+    def test_help_names_the_tool_and_every_command(self):
+        out = self.ctl("--help").stdout
+        self.assertTrue(out.startswith("usage: sway-themectl "))
+        for command in COMMANDS:
+            self.assertIn(command, out)
+
+    def test_errors_are_prefixed_with_the_tool_name(self):
+        self.assertTrue(self.ctl("apply", "nope", expect=1).stderr.startswith("sway-themectl: error: "))
+
+    def test_state_lives_under_its_own_name(self):
+        self.ctl("apply", "alpha")
+        self.assertEqual(sorted(os.listdir(self.home / ".local/state")), ["sway-themectl"])
+        self.assertTrue({"journal.log", "ledger.json", "lock", "process-logs"} <= set(os.listdir(self.state)))
+
+    def test_xdg_directories_do_not_move_anything(self):
+        xdg_config, xdg_state = self.root / "xdg-config", self.root / "xdg-state"
+        self.write(self.overlay / "tokens.json", '{"color": {"foreground": "#010203"}}')
+        self.ctl("apply", "alpha", XDG_CONFIG_HOME=str(xdg_config), XDG_STATE_HOME=str(xdg_state))
+        self.assertTrue((self.state / "ledger.json").is_file())
+        self.assertIn("fg=#010203", (self.themes / "active/generated/colors.conf").read_text())
+        self.assertFalse(xdg_config.exists() or xdg_state.exists())
+
+    def test_removed_commands_are_usage_errors(self):
+        for command in ("effects", "backup"):
+            self.ctl(command, expect=2)
+
+
+class UsageTests(ToolCase):
+    def test_usage_errors_exit_2(self):
+        self.ctl(expect=2)
+        self.ctl("apply", "alpha", "--only", "bogus", expect=2)
+        self.ctl("apply", "alpha", "--yes", expect=2)
+        self.ctl("frobnicate", expect=2)
+
+    def test_unknown_theme_and_bad_manifest_exit_1(self):
+        manifest = self.themes / "demo/alpha/theme.toml"
+        self.assertIn("not found", self.ctl("apply", "nope", expect=1).stderr)
+        manifest.write_text('schema = 2\nname = "alpha"\n')
+        self.assertIn("schema", self.ctl("apply", "alpha", expect=1).stderr)
+        manifest.write_text('schema = 1\nname = "alpha"\ntypo = 1\n')
+        self.assertIn("unknown key", self.ctl("apply", "alpha", expect=1).stderr)
+        manifest.write_text('schema = 1\nname = "other"\n')
+        self.assertIn("does not match directory", self.ctl("apply", "alpha", expect=1).stderr)
+
+    def test_destinations_outside_home_are_rejected(self):
+        manifest = self.themes / "demo/alpha/theme.toml"
+        manifest.write_text(manifest.read_text().replace("~/.config/ctl-app/app.conf", "/etc/evil"))
+        self.assertIn("outside $HOME", self.ctl("apply", "alpha", expect=1).stderr)
+
+    def test_an_active_path_that_is_not_a_symlink_is_an_error(self):
+        (self.themes / "active").mkdir()
+        self.assertIn("is not a symlink", self.ctl("apply", "alpha", expect=1).stderr)
+
+
+class ListAndStatusTests(ToolCase):
+    def test_list_and_current(self):
+        self.assertEqual(self.ctl("current").stdout.strip(), "none")
+        self.ctl("apply", "beta")
+        self.assertEqual(self.ctl("list").stdout.splitlines(), ["  demo/alpha", "* demo/beta"])
+        self.assertEqual(self.ctl("current").stdout.strip(), "demo/beta")
+
+    def test_status_reports_processes_and_drift(self):
+        self.ctl("apply", "alpha")
+        out = self.ctl("status").stdout
+        self.assertIn("active: demo/alpha", out)
+        self.assertIn("process dummy-a: alive", out)
+        self.assertIn("ledger drift: none", out)
+        self.ctl("stop")
+        self.assertIn("process dummy-a: NOT running", self.ctl("status").stdout)
+
+    def test_status_names_the_parent_of_an_extending_theme(self):
+        self.make_child()
+        self.ctl("apply", "child")
+        self.assertIn("active: demo/child (extends alpha)", self.ctl("status").stdout)
+
+
+class ScriptTests(ToolCase):
+    def test_the_script_is_executable_and_runs_python3_from_path_in_isolated_mode(self):
+        self.assertTrue(os.access(TOOL, os.X_OK))
+        self.assertEqual(TOOL.read_text().splitlines()[0], "#!/usr/bin/env -S python3 -I")
+
+    @unittest.skipUnless(Path("/usr/bin/env").is_file(), "no /usr/bin/env here")
+    def test_the_script_runs_through_its_shebang_with_the_python3_on_path(self):
+        python_dir = self.root / "python"
+        python_dir.mkdir()
+        (python_dir / "python3").symlink_to(sys.executable)
+        env = self.env(PATH=f"{python_dir}:{self.env()['PATH']}", PYTHONPATH=str(self.root / "planted"))
+        self.write(self.root / "planted/json.py", "raise SystemExit('the planted module was imported')\n")
+        result = subprocess.run([str(TOOL), "list"], capture_output=True, text=True, env=env,
+                                stdin=subprocess.DEVNULL, timeout=60)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.splitlines(), ["  demo/alpha", "  demo/beta"])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,8 @@
+schema = 1
+name = "dusk"
+description = "Dusk: dawn's layout in a dark palette."
+extends = "dawn"
+
+# Everything else (requirements, files, the mako process) comes from dawn.
+[gsettings."org.gnome.desktop.interface"]
+color-scheme = "prefer-dark"

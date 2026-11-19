@@ -1,0 +1,1987 @@
+#!/usr/bin/env -S python3 -I
+"""sway-themectl: switch sway desktop themes by flipping one symlink.
+
+Themes come in theme sets: ~/.config/themes/<set>/<theme>/theme.toml, with the set's templates
+in ~/.config/themes/<set>/templates/. The switch point is the symlink ~/.config/themes/active.
+Consumers read through it (sway includes, and any other config that can include a file), get a
+symlink from a manifest [[link]], or get a copy from a manifest [[copy]]. A theme that extends
+another, or that has an overlay directory in ~/.config/sway-themectl/, is read through a merged
+view of its layers. A ledger records what the tool wrote and what was there before it, so that
+`rollback` can take the tool off again. See README.md.
+"""
+
+import argparse
+import contextlib
+import dataclasses
+import datetime as dt
+import fcntl
+import hashlib
+import json
+import os
+import re
+import shlex
+import shutil
+import signal
+import string
+import subprocess
+import sys
+import tempfile
+import time
+from collections.abc import Callable, Iterable, Iterator, Sequence
+from pathlib import Path
+from typing import Any
+
+try:
+    import tomllib
+except ModuleNotFoundError:  # Python older than 3.11
+    sys.exit("sway-themectl: needs Python 3.11 or newer")
+
+PROG = "sway-themectl"
+SCHEMA = 1
+STEPS = ("link", "copy", "sway", "processes", "gsettings", "system")
+SDDM_DROPIN = f"/etc/sddm.conf.d/zz-{PROG}.conf"
+SDDM_THEMES_DIR = "/usr/share/sddm/themes"
+DEFAULT_MENU = ("rofi", "-dmenu", "-p", "Theme")
+
+NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
+HEALTH_TIMEOUT_S = 3.0
+HEALTH_POLL_S = 0.1
+TEST_TIMEOUT_S = 10.0
+ACTIVE = "active"
+TOKENS = "tokens.json"
+TMP_SUFFIX = f".{PROG}-tmp"
+VIEW_SKIPPED = (".git", "__pycache__")
+OWN_ONLY = ("generated",)   # top-level entries a view takes from the theme itself, never another layer
+SWAY_SCAN_LIMIT = 1 << 20   # bytes; bigger files under ~/.config/sway (wallpapers) are not searched
+
+
+class ToolError(Exception):
+    """A failure that is reported to the user as one line and exit status 1."""
+
+
+# --------------------------------------------------------------------------- #
+# Environment, logging, small file helpers
+
+
+@dataclasses.dataclass(frozen=True)
+class Context:
+    """Where everything lives: derived from $HOME, plus a system root for reading /etc and /usr."""
+    home: Path
+    system_root: Path
+
+    @classmethod
+    def from_environment(cls) -> "Context":
+        home = Path(os.environ.get("HOME") or Path.home())
+        return cls(home, Path(os.environ.get("SWAY_THEMECTL_SYSTEM_ROOT", "/")))
+
+    @property
+    def themes_dir(self) -> Path:
+        return self.home / ".config/themes"
+
+    @property
+    def active_link(self) -> Path:
+        return self.themes_dir / ACTIVE
+
+    @property
+    def overlay_dir(self) -> Path:
+        return self.home / ".config" / PROG
+
+    @property
+    def overlay_tokens(self) -> Path:
+        return self.overlay_dir / TOKENS
+
+    @property
+    def state_dir(self) -> Path:
+        return self.home / ".local/state" / PROG
+
+    @property
+    def views_dir(self) -> Path:
+        return self.state_dir / "view"
+
+    @property
+    def logs_dir(self) -> Path:
+        return self.state_dir / "process-logs"
+
+    @property
+    def ledger_path(self) -> Path:
+        return self.state_dir / "ledger.json"
+
+    @property
+    def journal_path(self) -> Path:
+        return self.state_dir / "journal.log"
+
+    def system_path(self, path: str) -> Path:
+        """An absolute system path (such as /etc/sddm.conf) under the system root."""
+        return self.system_root / path.lstrip("/")
+
+    def tilde(self, path: Path) -> str:
+        """Home-relative spelling (`~/x`) used in the ledger and messages."""
+        try:
+            return "~/" + str(path.relative_to(self.home))
+        except ValueError:
+            return str(path)
+
+    def untilde(self, key: str) -> Path:
+        """The path a `tilde` spelling stands for."""
+        return self.home / key[2:] if key.startswith("~/") else Path(key)
+
+    def expand(self, text: str, where: str) -> Path:
+        """Expand a manifest destination; it must stay inside $HOME."""
+        if not text.startswith(("~/", "/")):
+            raise ToolError(f"{where}: destination '{text}' must start with ~/ or /")
+        path = self.home / text[2:] if text.startswith("~/") else Path(text)
+        path = Path(os.path.normpath(path))
+        if path == self.home or self.home not in path.parents:
+            raise ToolError(f"{where}: destination '{text}' is outside $HOME")
+        return path
+
+
+class Log:
+    """Console output plus the append-only journal (path None disables the journal)."""
+
+    def __init__(self, journal_path: Path | None, dry_run: bool = False):
+        self.journal_path = journal_path
+        self.prefix = "[dry-run] " if dry_run else ""
+
+    def event(self, name: str, /, **fields: Any) -> None:
+        if self.journal_path is None:
+            return
+        stamp = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
+        pairs = " ".join(f"{key}={shlex.quote(str(value))}" for key, value in fields.items())
+        self.journal_path.parent.mkdir(parents=True, exist_ok=True)
+        with self.journal_path.open("a", encoding="utf-8") as journal:
+            journal.write(f"{stamp} {name} {pairs}".rstrip() + "\n")
+
+    def info(self, event: str, message: str, /, **fields: Any) -> None:
+        print(f"{self.prefix}{message}")
+        self.event(event, **fields)
+
+    def warn(self, message: str) -> None:
+        print(f"warning: {message}", file=sys.stderr)
+        self.event("warning", message=message)
+
+
+def run_tool(argv: Sequence[str], *, env: dict[str, str] | None = None, stdin: str | None = None,
+             cwd: Path | None = None, timeout: float | None = None) -> subprocess.CompletedProcess:
+    """Run a helper program, capturing text output; a program that cannot be run is a ToolError."""
+    try:
+        return subprocess.run(list(argv), capture_output=True, text=True, env=env,
+                              input=stdin, cwd=cwd, check=False, timeout=timeout)
+    except FileNotFoundError:
+        raise ToolError(f"command not found: {argv[0]}") from None
+    except OSError as err:
+        raise ToolError(f"cannot run {argv[0]}: {err.strerror}") from None
+
+
+def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def write_atomic(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}{TMP_SUFFIX}")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def install_file(src: Path, dest: Path) -> None:
+    """Copy src over dest atomically, keeping src's mode; src symlinks are followed, a dest symlink is replaced."""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest.with_name(f".{dest.name}{TMP_SUFFIX}")
+    shutil.copyfile(src, tmp)
+    shutil.copymode(src, tmp)
+    os.replace(tmp, dest)
+
+
+def atomic_symlink(target: str | Path, link: Path) -> None:
+    link.parent.mkdir(parents=True, exist_ok=True)
+    tmp = link.with_name(f".{link.name}{TMP_SUFFIX}")
+    with contextlib.suppress(FileNotFoundError):
+        tmp.unlink()
+    os.symlink(target, tmp)
+    os.replace(tmp, link)
+
+
+def backup_path(dest: Path) -> Path:
+    """Where the original at `dest` is kept: `<dest>.bak`, beside it."""
+    return dest.with_name(dest.name + ".bak")
+
+
+def check_name(name: str, what: str = "theme name") -> str:
+    if not NAME_RE.fullmatch(name):
+        raise ToolError(f"invalid {what} '{name}' (letters, digits, '_', '.', '-')")
+    return name
+
+
+def confirm(question: str, assume_yes: bool) -> None:
+    if assume_yes:
+        return
+    if not sys.stdin.isatty():
+        raise ToolError(f"{question} (needs confirmation; rerun with --yes)")
+    if input(f"{question} [y/N] ").strip().lower() not in ("y", "yes"):
+        raise ToolError("aborted")
+
+
+@contextlib.contextmanager
+def state_lock(ctx: Context) -> Iterator[None]:
+    """Serialize state-changing commands (a double-tapped `pick` keybinding, for one)."""
+    ctx.state_dir.mkdir(parents=True, exist_ok=True)
+    with (ctx.state_dir / "lock").open("w") as handle:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise ToolError(f"another {PROG} is running") from None
+        yield
+
+
+def _is_real_dir(path: Path) -> bool:
+    return path.is_dir() and not path.is_symlink()
+
+
+def _is_plain_file(path: Path) -> bool:
+    return path.is_file() and not path.is_symlink()
+
+
+# --------------------------------------------------------------------------- #
+# Manifest
+
+
+@dataclasses.dataclass(frozen=True)
+class Requirement:
+    """A program or other thing a theme uses: [[requires]] when `required`, [[optional]] otherwise."""
+    name: str
+    required: bool
+    command: str = ""
+    test: tuple[str, ...] = ()
+    note: str = ""
+    hint: str = ""
+
+
+@dataclasses.dataclass(frozen=True)
+class Process:
+    name: str
+    start: tuple[str, ...]
+    stop: tuple[str, ...]
+    alive: tuple[str, ...] | None = None
+    pid: tuple[str, ...] | None = None
+    reload: tuple[str, ...] = ()
+    needs: str = ""
+
+    @property
+    def alive_argv(self) -> tuple[str, ...]:
+        """Explicit `alive`, else pgrep on the start binary (comm is capped at 15 chars)."""
+        return self.alive or ("pgrep", "-x", Path(self.start[0]).name[:15])
+
+    @property
+    def pid_argv(self) -> tuple[str, ...]:
+        """Explicit `pid` (prints the process ids to signal when the stop command fails), else the pgrep."""
+        return self.pid or ("pgrep", "-x", Path(self.start[0]).name[:15])
+
+
+@dataclasses.dataclass(frozen=True)
+class FileEntry:
+    src: str
+    dest: Path
+    needs: str = ""
+
+
+@dataclasses.dataclass(frozen=True)
+class Manifest:
+    name: str
+    description: str = ""
+    extends: str = ""
+    requirements: tuple[Requirement, ...] = ()
+    processes: tuple[Process, ...] = ()
+    links: tuple[FileEntry, ...] = ()
+    copies: tuple[FileEntry, ...] = ()
+    sway_vars: str = ""
+    sway_theme: str = ""
+    gsettings: dict[str, dict[str, Any]] = dataclasses.field(default_factory=dict)
+    sddm_theme: str = ""
+    build_post: tuple[tuple[str, ...], ...] = ()
+
+
+def _typed(table: dict, key: str, kind: type, where: str, default: Any) -> Any:
+    value = table.get(key, default)
+    if not isinstance(value, kind):
+        raise ToolError(f"{where}: '{key}' must be of type {kind.__name__}")
+    return value
+
+
+def _reject_unknown(table: dict, allowed: Iterable[str], where: str) -> None:
+    unknown = sorted(set(table) - set(allowed))
+    if unknown:
+        raise ToolError(f"{where}: unknown key(s): {', '.join(unknown)}")
+
+
+def _argv(table: dict, key: str, where: str, required: bool = True) -> tuple[str, ...]:
+    value = table.get(key)
+    if value is None and not required:
+        return ()
+    if not (isinstance(value, list) and value and all(isinstance(item, str) for item in value)):
+        raise ToolError(f"{where}: '{key}' must be a non-empty list of strings")
+    return tuple(value)
+
+
+def _table(row: Any, allowed: Iterable[str], where: str) -> dict:
+    if not isinstance(row, dict):
+        raise ToolError(f"{where}: must be a table")
+    _reject_unknown(row, allowed, where)
+    return row
+
+
+def _needs(table: dict, where: str) -> str:
+    needs = _typed(table, "needs", str, where, "")
+    if "needs" in table and not needs.strip():
+        raise ToolError(f"{where}: 'needs' must name a requirement or a command")
+    return needs
+
+
+def _parse_requirements(raw: dict, where: str) -> tuple[Requirement, ...]:
+    """[[requires]] then [[optional]]; a name may be declared once per manifest."""
+    found = []
+    for key, required in (("requires", True), ("optional", False)):
+        for index, row in enumerate(_typed(raw, key, list, where, [])):
+            here = f"{where} {key}[{index}]"
+            table = _table(row, ("name", "command", "test", "note", "hint"), here)
+            found.append(Requirement(
+                name=check_name(_typed(table, "name", str, here, ""), "requirement name"),
+                required=required,
+                command=_typed(table, "command", str, here, ""),
+                test=_argv(table, "test", here, required=False),
+                note=_typed(table, "note", str, here, ""),
+                hint=_typed(table, "hint", str, here, ""),
+            ))
+    names = [req.name for req in found]
+    twice = sorted({name for name in names if names.count(name) > 1})
+    if twice:
+        raise ToolError(f"{where}: requirement(s) declared more than once: {', '.join(twice)}")
+    return tuple(found)
+
+
+def _parse_process(row: Any, where: str) -> Process:
+    table = _table(row, ("name", "start", "stop", "alive", "pid", "reload", "needs"), where)
+    name = check_name(_typed(table, "name", str, where, ""), "process name")
+    return Process(name, _argv(table, "start", where), _argv(table, "stop", where),
+                   _argv(table, "alive", where, required=False) or None,
+                   _argv(table, "pid", where, required=False) or None,
+                   _argv(table, "reload", where, required=False), _needs(table, where))
+
+
+def _parse_entries(ctx: Context, rows: Any, where: str) -> tuple[FileEntry, ...]:
+    if not isinstance(rows, list):
+        raise ToolError(f"{where}: must be an array of tables")
+    entries = []
+    for index, row in enumerate(rows):
+        here = f"{where}[{index}]"
+        table = _table(row, ("src", "dest", "needs"), here)
+        src = _typed(table, "src", str, here, "")
+        if not src or src.startswith("/") or ".." in Path(src).parts:
+            raise ToolError(f"{here}: 'src' must be a relative path inside the theme")
+        entries.append(FileEntry(src, ctx.expand(_typed(table, "dest", str, here, ""), here), _needs(table, here)))
+    return tuple(entries)
+
+
+def _parse_gsettings(raw: Any, where: str) -> dict[str, dict[str, Any]]:
+    if not isinstance(raw, dict) or not all(isinstance(table, dict) for table in raw.values()):
+        raise ToolError(f"{where}: must be a table of schema tables")
+    return {schema: dict(keys) for schema, keys in raw.items()}
+
+
+def _parse_hooks(raw: Any, where: str) -> tuple[tuple[str, ...], ...]:
+    if not (isinstance(raw, list) and all(isinstance(argv, list) and argv and all(isinstance(a, str) for a in argv)
+                                          for argv in raw)):
+        raise ToolError(f"{where}: 'post' must be a list of non-empty lists of strings")
+    return tuple(tuple(argv) for argv in raw)
+
+
+def _parse_extends(raw: dict, where: str) -> str:
+    extends = _typed(raw, "extends", str, where, "")
+    if "/" in extends:
+        raise ToolError(f"{where}: 'extends' names a theme in the same set, without a set name")
+    return check_name(extends, "'extends' theme name") if extends else ""
+
+
+def parse_manifest(ctx: Context, theme_dir: Path) -> Manifest:
+    path = theme_dir / "theme.toml"
+    try:
+        raw = tomllib.loads(path.read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError) as err:
+        raise ToolError(f"{path}: {err}") from None
+    where = str(path)
+    _reject_unknown(raw, ("schema", "name", "description", "extends", "requires", "optional", "process",
+                          "link", "copy", "sway", "gsettings", "system", "build"), where)
+    if raw.get("schema") != SCHEMA:
+        raise ToolError(f"{where}: unsupported schema {raw.get('schema')!r} (expected {SCHEMA})")
+    sway = _typed(raw, "sway", dict, where, {})
+    _reject_unknown(sway, ("vars", "theme"), f"{where} [sway]")
+    system = _typed(raw, "system", dict, where, {})
+    _reject_unknown(system, ("sddm_theme",), f"{where} [system]")
+    build = _typed(raw, "build", dict, where, {})
+    _reject_unknown(build, ("post",), f"{where} [build]")
+    sddm = _typed(system, "sddm_theme", str, where, "")
+    return Manifest(
+        name=_typed(raw, "name", str, where, ""),
+        description=_typed(raw, "description", str, where, ""),
+        extends=_parse_extends(raw, where),
+        requirements=_parse_requirements(raw, where),
+        processes=tuple(_parse_process(row, f"{where} process[{i}]")
+                        for i, row in enumerate(_typed(raw, "process", list, where, []))),
+        links=_parse_entries(ctx, raw.get("link", []), f"{where} link"),
+        copies=_parse_entries(ctx, raw.get("copy", []), f"{where} copy"),
+        sway_vars=_typed(sway, "vars", str, where, ""),
+        sway_theme=_typed(sway, "theme", str, where, ""),
+        gsettings=_parse_gsettings(raw.get("gsettings", {}), f"{where} gsettings"),
+        sddm_theme=check_name(sddm, "sddm_theme") if sddm else "",
+        build_post=_parse_hooks(build.get("post", []), f"{where} [build]"),
+    )
+
+
+def _merge_by(parent: Iterable, child: Iterable, key: Callable) -> tuple:
+    merged = {key(item): item for item in parent}
+    merged.update({key(item): item for item in child})
+    return tuple(merged.values())
+
+
+def merge_manifests(parent: Manifest, child: Manifest) -> Manifest:
+    """Child wins on conflict; lists merge by identity (requirement name, process name, destination)."""
+    gsettings = {schema: dict(keys) for schema, keys in parent.gsettings.items()}
+    for schema, keys in child.gsettings.items():
+        gsettings.setdefault(schema, {}).update(keys)
+    return dataclasses.replace(
+        child,
+        description=child.description or parent.description,
+        requirements=_merge_by(parent.requirements, child.requirements, lambda r: r.name),
+        processes=_merge_by(parent.processes, child.processes, lambda p: p.name),
+        links=_merge_by(parent.links, child.links, lambda e: e.dest),
+        copies=_merge_by(parent.copies, child.copies, lambda e: e.dest),
+        sway_vars=child.sway_vars or parent.sway_vars,
+        sway_theme=child.sway_theme or parent.sway_theme,
+        gsettings=gsettings,
+        sddm_theme=child.sddm_theme or parent.sddm_theme,
+        build_post=child.build_post or parent.build_post,
+    )
+
+
+def labelled_entries(ctx: Context, manifest: Manifest) -> list[tuple[str, "FileEntry | Process"]]:
+    """Every link, copy, and process entry with the label messages use for it."""
+    return ([(f"link {ctx.tilde(entry.dest)}", entry) for entry in manifest.links]
+            + [(f"copy {ctx.tilde(entry.dest)}", entry) for entry in manifest.copies]
+            + [(f"process {proc.name}", proc) for proc in manifest.processes])
+
+
+# --------------------------------------------------------------------------- #
+# Theme sets, lookup (with `extends`), and the merged view
+
+
+@dataclasses.dataclass(frozen=True)
+class Theme:
+    """A manifest merged along its `extends` chain.
+
+    `lineage` holds the theme directories, own first. `layers` holds every directory the merged
+    view is made of, highest first, with each theme's overlay directory directly above that theme.
+    """
+    set_name: str
+    name: str
+    dir: Path
+    manifest: Manifest
+    lineage: tuple[Path, ...]
+    layers: tuple[Path, ...]
+
+    @property
+    def qualified(self) -> str:
+        return f"{self.set_name}/{self.name}"
+
+    @property
+    def templates_dir(self) -> Path:
+        return self.dir.parent / "templates"
+
+    @property
+    def uses_view(self) -> bool:
+        return len(self.layers) > 1
+
+    @property
+    def has_tokens(self) -> bool:
+        """True when this theme or one it extends has a tokens.json, so it is built."""
+        return any((directory / TOKENS).is_file() for directory in self.lineage)
+
+    def resolve(self, rel: str) -> Path | None:
+        """First existing `rel` in the layers (highest wins); OWN_ONLY entries come from the theme itself."""
+        top = Path(rel).parts[0]
+        for directory in (self.dir,) if top in OWN_ONLY else self.layers:
+            candidate = directory / rel
+            if candidate.exists():
+                return candidate
+        return None
+
+    def require(self, rel: str, what: str) -> Path:
+        found = self.resolve(rel)
+        if found is None:
+            raise ToolError(f"theme '{self.qualified}': {what} '{rel}' not found in {self.dir}, its overlay, or its parents")
+        return found
+
+    def root(self, ctx: Context) -> Path:
+        """What `active` points at for this theme: its own directory, or its merged view."""
+        return ctx.views_dir / self.set_name / self.name if self.uses_view else self.dir
+
+
+def list_sets(ctx: Context) -> list[str]:
+    """Directories under ~/.config/themes other than `active`: each is a theme set."""
+    if not ctx.themes_dir.is_dir():
+        return []
+    return sorted(entry.name for entry in ctx.themes_dir.iterdir()
+                  if entry.name != ACTIVE and NAME_RE.fullmatch(entry.name) and entry.is_dir())
+
+
+def list_themes(ctx: Context) -> list[str]:
+    """Every theme as <set>/<theme>, sorted."""
+    return [f"{set_name}/{entry.name}" for set_name in list_sets(ctx)
+            for entry in sorted((ctx.themes_dir / set_name).iterdir())
+            if NAME_RE.fullmatch(entry.name) and (entry / "theme.toml").is_file()]
+
+
+def split_qualified(ref: str) -> tuple[str, str]:
+    """(set, theme) from `<set>/<theme>`; both parts must be valid names."""
+    set_name, _, name = ref.partition("/")
+    if set_name == ACTIVE:
+        raise ToolError(f"'{ACTIVE}' is the switch point, not a theme set")
+    return check_name(set_name, "set name"), check_name(name)
+
+
+def find_theme(ctx: Context, ref: str) -> tuple[str, str]:
+    """(set, theme) for `<set>/<theme>`, or for a bare theme name that exactly one set holds."""
+    if "/" in ref:
+        return split_qualified(ref)
+    check_name(ref)
+    holders = [set_name for set_name in list_sets(ctx) if (ctx.themes_dir / set_name / ref / "theme.toml").is_file()]
+    if not holders:
+        raise ToolError(f"theme '{ref}' not found in any theme set under {ctx.tilde(ctx.themes_dir)}")
+    if len(holders) > 1:
+        raise ToolError(f"theme '{ref}' is in more than one set; name one of: "
+                        + ", ".join(f"{set_name}/{ref}" for set_name in holders))
+    return holders[0], ref
+
+
+def load_theme(ctx: Context, ref: str) -> Theme:
+    return _load(ctx, *find_theme(ctx, ref), ())
+
+
+def _load(ctx: Context, set_name: str, name: str, seen: tuple[str, ...]) -> Theme:
+    theme_dir = ctx.themes_dir / set_name / name
+    if not (theme_dir / "theme.toml").is_file():
+        raise ToolError(f"theme '{set_name}/{name}' not found ({ctx.tilde(theme_dir)}/theme.toml)")
+    own = parse_manifest(ctx, theme_dir)
+    if own.name != name:
+        raise ToolError(f"{theme_dir}/theme.toml: name '{own.name}' does not match directory '{name}'")
+    overlay = ctx.overlay_dir / name
+    layers = ((overlay,) if overlay.is_dir() else ()) + (theme_dir,)
+    if not own.extends:
+        return Theme(set_name, name, theme_dir, own, (theme_dir,), layers)
+    if own.extends == name or own.extends in seen:
+        raise ToolError(f"theme '{set_name}/{name}': extends cycle through '{own.extends}'")
+    parent = _load(ctx, set_name, own.extends, seen + (name,))
+    return Theme(set_name, name, theme_dir, merge_manifests(parent.manifest, own),
+                 (theme_dir, *parent.lineage), (*layers, *parent.layers))
+
+
+def current_name(ctx: Context) -> str | None:
+    """The active theme as <set>/<theme>, read from where `active` points; None when unset."""
+    link = ctx.active_link
+    if link.is_symlink():
+        return "/".join(Path(os.readlink(link)).parts[-2:])
+    if link.exists():
+        raise ToolError(f"{link} exists and is not a symlink")
+    return None
+
+
+def load_active(ctx: Context, log: Log) -> Theme | None:
+    """The active theme, or None when unset or unreadable (a broken old theme must not block a switch)."""
+    name = current_name(ctx)
+    if name is None:
+        return None
+    try:
+        return load_theme(ctx, name)
+    except ToolError as err:
+        log.warn(f"active theme '{name}' is unreadable: {err}")
+        return None
+
+
+def _merge_into(out: Path, providers: Sequence[Path], own: Path | None = None) -> None:
+    """Fill `out` with one entry per name found in `providers` (highest first, all real dirs).
+
+    A name that only one provider holds, or whose winner is a file or a symlink, becomes a symlink
+    to the winner, so files added there later show up without a rebuild. Only a directory that
+    several providers hold as a real directory is merged entry by entry. With `own` (at the top
+    level), the names in OWN_ONLY come from `own` alone.
+    """
+    out.mkdir(parents=True)
+    names = sorted({entry.name for directory in providers for entry in directory.iterdir()} - set(VIEW_SKIPPED))
+    for name in names:
+        candidates = (own,) if own is not None and name in OWN_ONLY else providers
+        holders = [directory / name for directory in candidates if os.path.lexists(directory / name)]
+        if not holders:
+            continue
+        shared = []
+        for holder in holders:            # the run of real directories from the winner down
+            if not _is_real_dir(holder):
+                break
+            shared.append(holder)
+        if len(shared) > 1:
+            _merge_into(out / name, shared)
+        else:
+            os.symlink(holders[0], out / name)
+
+
+def build_view(theme: Theme, dest: Path) -> None:
+    """(Re)create `dest` as the theme's layers merged, highest winning; a one-layer theme is a symlink."""
+    tmp = dest.with_name(f".{dest.name}{TMP_SUFFIX}")
+    old = dest.with_name(f".{dest.name}.{PROG}-old")
+    for stale in (tmp, old):
+        if stale.is_symlink() or stale.is_file():
+            stale.unlink()
+        else:
+            shutil.rmtree(stale, ignore_errors=True)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    if theme.uses_view:
+        _merge_into(tmp, theme.layers, own=theme.dir)
+    else:
+        os.symlink(theme.dir, tmp)
+    if os.path.lexists(dest):
+        os.replace(dest, old) if _is_real_dir(dest) else dest.unlink()
+    os.replace(tmp, dest)
+    shutil.rmtree(old, ignore_errors=True)
+
+
+def refresh_view(ctx: Context, theme: Theme, log: Log) -> Theme:
+    """Bring a theme's merged view up to date; a one-layer theme is read in place and has none.
+
+    What others put in the view is moved into the overlay first (see `view_strays`), and the theme
+    is returned as reloaded, so that its layers include the overlay that now holds those files.
+    """
+    if not theme.uses_view:
+        return theme
+    strays = view_strays(ctx, theme.root(ctx))
+    refuse_stuck_strays(ctx, strays)
+    move_strays(ctx, strays, log)
+    if strays:
+        theme = load_theme(ctx, theme.qualified)
+    build_view(theme, theme.root(ctx))
+    return theme
+
+
+def list_views(ctx: Context) -> list[Path]:
+    """Every merged view in the state directory, as view/<set>/<theme>."""
+    if not ctx.views_dir.is_dir():
+        return []
+    sets = [path for path in sorted(ctx.views_dir.iterdir()) if NAME_RE.fullmatch(path.name) and _is_real_dir(path)]
+    return [view for set_dir in sets for view in sorted(set_dir.iterdir())
+            if NAME_RE.fullmatch(view.name) and _is_real_dir(view)]
+
+
+def view_strays(ctx: Context, view: Path) -> list[tuple[Path, Path]]:
+    """(entry, overlay path) for everything in the merged view `view` that no view build put there.
+
+    A build makes only real directories and symlinks to `<layer>/<the same relative path>`. Anything
+    else, such as a file a program saved through a [[link]], is someone else's. Its place is the same
+    relative path in the overlay of the view's theme, where it stays in effect.
+    """
+    roots = (ctx.themes_dir / view.parent.name, ctx.overlay_dir)
+    strays = []
+    for current, dirnames, filenames in os.walk(view):
+        for name in sorted((*dirnames, *filenames)):
+            path = Path(current) / name
+            rel = path.relative_to(view)
+            ours = _is_layer_link(path, rel, roots) if path.is_symlink() else path.is_dir()
+            if not ours:
+                strays.append((path, ctx.overlay_dir / view.name / rel))
+    return strays
+
+
+def _is_layer_link(path: Path, rel: Path, roots: tuple[Path, ...]) -> bool:
+    """Whether the symlink `path` is one a view build makes: to `<layer>/<rel>`, for a layer in one of `roots`."""
+    target = os.readlink(path)
+    suffix = os.sep + str(rel)
+    return target.endswith(suffix) and Path(target[:-len(suffix)]).parent in roots
+
+
+def stuck_strays(strays: Sequence[tuple[Path, Path]]) -> list[tuple[Path, Path]]:
+    """The strays whose place in the overlay is already taken."""
+    return [(entry, home) for entry, home in strays if os.path.lexists(home)]
+
+
+def refuse_stuck_strays(ctx: Context, strays: Sequence[tuple[Path, Path]]) -> None:
+    """A ToolError naming each stray the overlay cannot take, so that nothing is moved or lost."""
+    stuck = stuck_strays(strays)
+    if stuck:
+        pairs = "; ".join(f"{ctx.tilde(entry)} (the overlay has {ctx.tilde(home)})" for entry, home in stuck)
+        raise ToolError(f"a merged view holds files {PROG} did not put there, and the overlay already has "
+                        f"something in their place: {pairs}; keep one of each pair and move the other away")
+
+
+def move_strays(ctx: Context, strays: Sequence[tuple[Path, Path]], log: Log, dry_run: bool = False) -> None:
+    """Move each stray from its view to its place in the overlay; the places must be free."""
+    for entry, home in strays:
+        log.info("view.rescue", f"move {ctx.tilde(entry)} into the overlay: {ctx.tilde(home)}", src=entry, dest=home)
+        if not dry_run:
+            home.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(entry, home)
+
+
+# --------------------------------------------------------------------------- #
+# Requirements
+
+
+def requirement_present(req: Requirement, theme_dir: Path) -> bool:
+    """The command is on PATH (not looked up when only a test is given) and the test exits 0 (when given)."""
+    if (req.command or not req.test) and shutil.which(req.command or req.name) is None:
+        return False
+    if not req.test:
+        return True
+    env = {**os.environ, "THEME_DIR": str(theme_dir)}
+    try:
+        return run_tool(req.test, env=env, cwd=theme_dir, timeout=TEST_TIMEOUT_S).returncode == 0
+    except (ToolError, subprocess.TimeoutExpired):
+        return False
+
+
+class Probe:
+    """Whether each of one theme's requirements is present here, decided once per name.
+
+    A `needs` name that the theme does not declare is looked up as a command on PATH.
+    """
+
+    def __init__(self, ctx: Context, theme: Theme):
+        self.ctx, self.theme = ctx, theme
+        self.declared = {req.name: req for req in theme.manifest.requirements}
+        self.found: dict[str, bool] = {}
+
+    def __call__(self, name: str) -> bool:
+        if name not in self.found:
+            req = self.declared.get(name)
+            self.found[name] = requirement_present(req, self.theme.dir) if req else shutil.which(name) is not None
+        return self.found[name]
+
+    def usable(self, entry: FileEntry | Process) -> bool:
+        return not entry.needs or self(entry.needs)
+
+    def missing_required(self) -> list[Requirement]:
+        return [req for req in self.theme.manifest.requirements if req.required and not self(req.name)]
+
+    def skipped(self) -> list[str]:
+        """The entries this machine cannot use, as `<label> (needs <name>)`; the [gsettings] table needs gsettings."""
+        skipped = [f"{label} (needs {entry.needs})" for label, entry in labelled_entries(self.ctx, self.theme.manifest)
+                   if not self.usable(entry)]
+        if self.theme.manifest.gsettings and not self("gsettings"):
+            skipped.append("gsettings (needs gsettings)")
+        return skipped
+
+    def report(self) -> list[str]:
+        """One line per requirement, required ones first: kind, name, found or missing, and what follows."""
+        users: dict[str, list[str]] = {}
+        for label, entry in labelled_entries(self.ctx, self.theme.manifest):
+            if entry.needs:
+                users.setdefault(entry.needs, []).append(label)
+        declared = sorted(self.theme.manifest.requirements, key=lambda req: not req.required)
+        rows = [(req.name, req) for req in declared] + [(name, None) for name in users if name not in self.declared]
+        width = max((len(name) for name, _ in rows), default=0)
+        lines = []
+        for name, req in rows:
+            found = self(name)
+            kind = "required" if req is not None and req.required else "optional"
+            text = self._consequence(req, found, users.get(name, []))
+            lines.append(f"{kind:<8}  {name:<{width}}  {'found' if found else 'missing':<7}  {text}".rstrip())
+        return lines
+
+    @staticmethod
+    def _consequence(req: Requirement | None, found: bool, users: list[str]) -> str:
+        if req is not None and req.required:
+            lead = "" if found else "apply stops"
+        elif users:
+            lead = ("enables " if found else "skips ") + ", ".join(users)
+        else:
+            lead = "" if found else "nothing is skipped"
+        note = req.note if req is not None else "not declared; looked up on PATH"
+        hint = req.hint if req is not None and not found else ""
+        return "; ".join(part for part in (lead, note, hint) if part)
+
+
+# --------------------------------------------------------------------------- #
+# Ledger
+
+
+class Ledger:
+    """What sway-themectl wrote, and what was at each place before it first wrote there.
+
+    Keys are `~/` paths. `copies` maps a copied file to its sha256 and `links` a link to its
+    target. `originals` says, once per destination and never updated, what was there before:
+    nothing ("absent"), something now kept as <dest>.bak ("bak"), or something replaced without
+    a copy because <dest>.bak was already taken ("replaced"). A destination the tool takes off
+    again before rollback, a stale link, leaves `originals` once nothing of it waits in a .bak.
+    `made_dirs` lists the directories created for destinations. `gsettings` holds each key's
+    value from before its first change, and `sddm_themes` whether each login screen theme
+    directory existed before its copy command was first printed. `skipped` lists the entries the
+    last apply skipped. An apply saves the ledger before each change it records.
+    """
+
+    def __init__(self, path: Path):
+        self.path = path
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            data = {}
+        except (OSError, json.JSONDecodeError) as err:
+            raise ToolError(f"{path}: {err}") from None
+        self.copies: dict[str, str] = dict(data.get("copies", {}))
+        self.links: dict[str, str] = dict(data.get("links", {}))
+        self.originals: dict[str, str] = dict(data.get("originals", {}))
+        self.made_dirs: list[str] = list(data.get("made_dirs", []))
+        self.gsettings: dict[str, dict[str, str]] = {schema: dict(keys)
+                                                     for schema, keys in data.get("gsettings", {}).items()}
+        self.sddm_themes: dict[str, str] = dict(data.get("sddm_themes", {}))
+        self.skipped: list[str] = list(data.get("skipped", []))
+
+    def as_dict(self) -> dict[str, Any]:
+        return {"copies": self.copies, "links": self.links, "originals": self.originals,
+                "made_dirs": self.made_dirs, "gsettings": self.gsettings,
+                "sddm_themes": self.sddm_themes, "skipped": self.skipped}
+
+    def is_empty(self) -> bool:
+        return not any(self.as_dict().values())
+
+    def save(self) -> None:
+        write_atomic(self.path, json.dumps(self.as_dict(), indent=2, sort_keys=True) + "\n")
+
+    def clear(self) -> None:
+        self.path.unlink(missing_ok=True)
+
+    def owner(self, key: str, dest: Path) -> str:
+        """What is at `dest`: 'absent'; 'ours' (still what the tool wrote); 'changed' (the tool wrote
+        there, and something else, of any kind, is there now); or 'foreign' (the tool never wrote there)."""
+        if not os.path.lexists(dest):
+            return "absent"
+        if key in self.links:
+            return "ours" if dest.is_symlink() and os.readlink(dest) == self.links[key] else "changed"
+        if key in self.copies:
+            return "ours" if _is_plain_file(dest) and sha256_file(dest) == self.copies[key] else "changed"
+        return "foreign"
+
+    def drift(self, ctx: Context) -> list[str]:
+        """Copy destinations that are missing or whose content differs from what was written."""
+        drifted = []
+        for key, recorded in sorted(self.copies.items()):
+            path = ctx.untilde(key)
+            if not _is_plain_file(path) or sha256_file(path) != recorded:
+                drifted.append(key)
+        return drifted
+
+
+# --------------------------------------------------------------------------- #
+# Processes, sway, gsettings, system helpers
+
+
+class Processes:
+    """Start, stop, alive checks, and reloads for one theme's [[process]] entries whose `needs` are met."""
+
+    def __init__(self, ctx: Context, log: Log, theme: Theme, dry_run: bool = False, probe: Probe | None = None):
+        self.ctx, self.log, self.theme, self.dry_run = ctx, log, theme, dry_run
+        self.probe = probe or Probe(ctx, theme)
+        self.usable = [proc for proc in theme.manifest.processes if self.probe.usable(proc)]
+        self.env = {**os.environ, "THEME_DIR": str(theme.root(ctx))}
+
+    def is_alive(self, proc: Process) -> bool:
+        return run_tool(proc.alive_argv, env=self.env).returncode == 0
+
+    def start_missing(self) -> set[str]:
+        """Start each usable process that is not alive, saying so for each one skipped; returns the names started."""
+        started = set()
+        for proc in self.theme.manifest.processes:
+            if not self.probe.usable(proc):
+                self.log.info("skip", f"skip process {proc.name}: needs {proc.needs}", name=proc.name, needs=proc.needs)
+            elif self.is_alive(proc):
+                self.log.info("process.keep", f"{proc.name}: already running", name=proc.name)
+            else:
+                self.start(proc)
+                started.add(proc.name)
+        return started
+
+    def stop_all(self, only: Iterable[Process] | None = None) -> None:
+        for proc in (self.usable if only is None else only):
+            if self.is_alive(proc):
+                self.stop(proc)
+            else:
+                self.log.info("process.idle", f"{proc.name}: not running", name=proc.name)
+
+    def start(self, proc: Process) -> None:
+        if self.dry_run:
+            self.log.info("process.start", f"would start {proc.name}: {shlex.join(proc.start)}", name=proc.name)
+            return
+        log_path = self.ctx.logs_dir / f"{proc.name}.log"
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            with log_path.open("ab") as out:
+                child = subprocess.Popen(proc.start, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT,
+                                         start_new_session=True, env=self.env, cwd=self.ctx.home)
+        except OSError as err:
+            raise ToolError(f"cannot start {proc.name}: {err}") from None
+        self.log.event("process.start", name=proc.name, pid=child.pid)
+        if self._wait_alive(proc, child):
+            print(f"started {proc.name}")
+        else:
+            self.log.warn(f"{proc.name} is not alive after {HEALTH_TIMEOUT_S:g}s; see {log_path}")
+
+    def stop(self, proc: Process) -> None:
+        if self.dry_run:
+            self.log.info("process.stop", f"would stop {proc.name}: {shlex.join(proc.stop)}", name=proc.name)
+            return
+        run_tool(proc.stop, env=self.env)
+        if self._wait_dead(proc):
+            self.log.info("process.stop", f"stopped {proc.name}", name=proc.name)
+            return
+        # A process that survives its own stop command (e.g. a crash handler relaunching it on exit)
+        # gets SIGTERM, then SIGKILL, on the ids its `pid` command reports.
+        for sig in (signal.SIGTERM, signal.SIGKILL):
+            pids = self._pids(proc)
+            if not pids:
+                break
+            self.log.warn(f"{proc.name} survived its stop command; sending {sig.name} to {pids}")
+            for pid in pids:
+                with contextlib.suppress(ProcessLookupError, PermissionError):
+                    os.kill(pid, sig)
+            if self._wait_dead(proc):
+                self.log.info("process.stop", f"stopped {proc.name} with {sig.name}", name=proc.name)
+                return
+        self.log.warn(f"{proc.name} is still alive after its stop command")
+
+    def reload(self, proc: Process) -> None:
+        """Run the process's `reload` argv; a failure is a warning, never an error."""
+        try:
+            result = run_tool(proc.reload, env=self.env)
+        except ToolError as err:
+            self.log.warn(f"{proc.name}: reload failed: {err}")
+            return
+        if result.returncode == 0:
+            self.log.info("process.reload", f"{proc.name}: reloaded", name=proc.name)
+        else:
+            self.log.warn(f"{proc.name}: reload exited {result.returncode}")
+
+    def _wait_dead(self, proc: Process) -> bool:
+        deadline = time.monotonic() + HEALTH_TIMEOUT_S
+        while time.monotonic() < deadline:
+            if not self.is_alive(proc):
+                return True
+            time.sleep(HEALTH_POLL_S)
+        return not self.is_alive(proc)
+
+    def _pids(self, proc: Process) -> list[int]:
+        """Process ids named by the pid command's output; anything that is not an integer is ignored."""
+        out = run_tool(proc.pid_argv, env=self.env).stdout
+        return [int(word) for word in out.split() if word.isdigit()]
+
+    def _wait_alive(self, proc: Process, child: subprocess.Popen) -> bool:
+        deadline = time.monotonic() + HEALTH_TIMEOUT_S
+        while time.monotonic() < deadline:
+            if self.is_alive(proc):
+                return True
+            if child.poll() not in (None, 0):
+                return False
+            time.sleep(HEALTH_POLL_S)
+        return False
+
+
+def reconcile_processes(ctx: Context, log: Log, old: Theme | None, new: Theme, dry_run: bool = False,
+                        probe: Probe | None = None) -> set[str]:
+    """Stop `old` processes that `new` lacks or starts differently, then start the `new` ones that are not alive.
+
+    `probe`, when given, is `new`'s. Returns the names started.
+    """
+    runner = Processes(ctx, log, new, dry_run, probe)
+    if old is not None:
+        kept = {proc.name: proc.start for proc in runner.usable}
+        leaving = Processes(ctx, log, old, dry_run)
+        leaving.stop_all([proc for proc in leaving.usable if kept.get(proc.name) != proc.start])
+    return runner.start_missing()
+
+
+def reload_sway(log: Log, enabled: bool, dry_run: bool = False) -> None:
+    if not enabled or not os.environ.get("SWAYSOCK"):
+        log.info("reload.skip", "sway reload skipped")
+        return
+    if dry_run:
+        log.info("reload", "would run: swaymsg reload")
+        return
+    result = run_tool(["swaymsg", "reload"])
+    if result.returncode != 0:
+        raise ToolError(f"swaymsg reload failed: {(result.stderr or result.stdout).strip()}")
+    log.event("reload")
+
+
+def gvariant_literal(value: Any) -> str:
+    """Render a TOML value as a GVariant text literal for `gsettings set`."""
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (int, float)):
+        return repr(value)
+    if isinstance(value, str):
+        return "'" + value.replace("\\", "\\\\").replace("'", "\\'") + "'"
+    if isinstance(value, list):
+        return "[" + ", ".join(gvariant_literal(item) for item in value) + "]"
+    raise ToolError(f"unsupported gsettings value: {value!r}")
+
+
+def sddm_source(ctx: Context, theme: Theme) -> Path | None:
+    """The login screen theme directory the theme ships for its `sddm_theme`, if any."""
+    name = theme.manifest.sddm_theme
+    if not name:
+        return None
+    source = theme.root(ctx) / "sddm" / name if theme.uses_view else theme.resolve(f"sddm/{name}")
+    return source if source is not None and source.is_dir() else None
+
+
+def sddm_theme_before(ctx: Context, ledger: Ledger, name: str) -> str:
+    """'absent' or 'present': whether the login screen theme directory `name` existed before the
+    tool first printed its copy command (as the ledger recorded it, else as it is now)."""
+    if name in ledger.sddm_themes:
+        return ledger.sddm_themes[name]
+    return "present" if ctx.system_path(f"{SDDM_THEMES_DIR}/{name}").exists() else "absent"
+
+
+def system_commands(ctx: Context, theme: Theme, ledger: Ledger) -> list[str]:
+    """Exact commands for the root steps that are still needed; the tool prints them and never runs them.
+
+    The copy command is left out when the system had a login screen theme of that name before the
+    tool: copying over it would mix the two, with no way back.
+    """
+    name = theme.manifest.sddm_theme
+    if not name:
+        return []
+    commands = []
+    source = sddm_source(ctx, theme)
+    if source is not None and sddm_theme_before(ctx, ledger, name) == "absent":
+        # -L: a merged view is made of symlinks.
+        commands.append(f"sudo cp -rTL {shlex.quote(str(source))} {shlex.quote(f'{SDDM_THEMES_DIR}/{name}')}")
+    if effective_sddm_theme(ctx) != name:
+        commands.append(r"printf '[Theme]\nCurrent=%s\n' " + shlex.quote(name) + f" | sudo tee {SDDM_DROPIN} >/dev/null")
+    return commands
+
+
+def login_screen_undo(ctx: Context, ledger: Ledger) -> list[str]:
+    """Commands that undo the login screen step, for the parts of it that are in place."""
+    commands = []
+    if ctx.system_path(SDDM_DROPIN).exists():
+        commands.append(f"sudo rm -f {SDDM_DROPIN}")
+    for name, before in sorted(ledger.sddm_themes.items()):
+        target = f"{SDDM_THEMES_DIR}/{name}"
+        if before == "absent" and ctx.system_path(target).is_dir():
+            commands.append(f"sudo rm -r {shlex.quote(target)}")
+    return commands
+
+
+def sddm_config_files(ctx: Context) -> list[Path]:
+    """Files in the order sddm reads them: /etc/sddm.conf, then /etc/sddm.conf.d/*.conf sorted by name."""
+    files = [ctx.system_path("/etc/sddm.conf")]
+    drop_in_dir = ctx.system_path("/etc/sddm.conf.d")
+    if drop_in_dir.is_dir():
+        files += sorted(drop_in_dir.glob("*.conf"), key=lambda path: path.name)
+    return [path for path in files if path.is_file()]
+
+
+def _current_theme_in(text: str) -> str | None:
+    """The last `Current=` inside a `[Theme]` section of one config file."""
+    section, current = "", None
+    for line in text.splitlines():
+        line = line.strip()
+        if line.startswith("[") and line.endswith("]"):
+            section = line[1:-1].strip()
+        elif section == "Theme":
+            key, _, value = line.partition("=")
+            if key.strip() == "Current":
+                current = value.strip()
+    return current or None
+
+
+def effective_sddm_theme(ctx: Context) -> str | None:
+    """The theme sddm will use: the last `[Theme] Current=` across `sddm_config_files`, or None."""
+    effective = None
+    for path in sddm_config_files(ctx):
+        try:
+            found = _current_theme_in(path.read_text(encoding="utf-8", errors="replace"))
+        except OSError:
+            continue
+        effective = found or effective
+    return effective
+
+
+def sway_config_mentions_active(ctx: Context) -> bool:
+    """Whether any file under ~/.config/sway names a path under themes/active/."""
+    for current, dirnames, filenames in os.walk(ctx.home / ".config/sway"):
+        dirnames[:] = [name for name in dirnames if name not in VIEW_SKIPPED]
+        for name in filenames:
+            path = Path(current) / name
+            with contextlib.suppress(OSError):
+                if path.stat().st_size <= SWAY_SCAN_LIMIT and b"themes/active/" in path.read_bytes():
+                    return True
+    return False
+
+
+def check_sway_config(ctx: Context, theme: Theme, log: Log) -> None:
+    """Run `sway -C` against a temporary config tree whose `active` already points at `theme`.
+
+    sway exits 0 for errors inside included files, so any `[ERROR]` line also fails the check.
+    Without ~/.config/sway/config, or without sway on PATH, there is nothing to check with: the
+    check is skipped with a warning.
+    """
+    if not (ctx.home / ".config/sway/config").is_file():
+        log.warn("~/.config/sway/config not found; sway -C check skipped")
+        return
+    if shutil.which("sway") is None:
+        log.warn("sway not found on PATH; sway -C check skipped")
+        return
+    with tempfile.TemporaryDirectory(prefix=f"{PROG}-preflight-") as tmp:
+        tmp_home = Path(tmp)
+        stage_config_tree(ctx, theme, tmp_home)
+        env = {**os.environ, "HOME": str(tmp_home)}
+        result = run_tool(["sway", "-C", "-c", str(tmp_home / ".config/sway/config")], env=env)
+    output = (result.stdout + result.stderr).strip()
+    if result.returncode != 0 or "[ERROR]" in output:
+        raise ToolError(f"sway rejected the config with theme '{theme.qualified}':\n{output}")
+    log.info("preflight", "sway -C passed")
+
+
+def stage_config_tree(ctx: Context, theme: Theme, tmp_home: Path) -> None:
+    """Copy ~/.config/sway into `tmp_home` and give it a themes directory whose `active` is `theme`."""
+    sway_dir = ctx.home / ".config/sway"
+    shutil.copytree(sway_dir, tmp_home / ".config/sway", symlinks=True,
+                    ignore=shutil.ignore_patterns(*VIEW_SKIPPED))
+    themes = tmp_home / ".config/themes"
+    themes.mkdir(parents=True)
+    for entry in ctx.themes_dir.iterdir() if ctx.themes_dir.is_dir() else ():
+        if entry.name != ACTIVE:
+            os.symlink(entry, themes / entry.name)
+    build_view(theme, themes / ACTIVE)
+
+
+# --------------------------------------------------------------------------- #
+# apply
+
+
+@dataclasses.dataclass(frozen=True)
+class ApplyOptions:
+    only: tuple[str, ...] = ()
+    system: bool = False
+    dry_run: bool = False
+    reload: bool = True
+
+    def steps(self) -> list[str]:
+        wanted = set(self.only) if self.only else set(STEPS) - {"system"}
+        if self.system:
+            wanted.add("system")
+        return [step for step in STEPS if step in wanted]
+
+
+class ApplyRun:
+    """One `sway-themectl apply`: preflight, ordered steps, and recovery after a failed flip."""
+
+    def __init__(self, ctx: Context, theme: Theme, options: ApplyOptions):
+        self.ctx, self.theme, self.options = ctx, theme, options
+        self.dry = options.dry_run
+        self.log = Log(None if self.dry else ctx.journal_path, self.dry)
+        self.ledger = Ledger(ctx.ledger_path)
+        self.old_name = current_name(ctx)
+        self.old_target = os.readlink(ctx.active_link) if self.old_name else None
+        self.old = load_active(ctx, self.log)
+        self.probe = Probe(ctx, theme)
+        self.planned: set[Path] = set()    # files a dry run's build would write
+        self.started: set[str] = set()
+        self.flipped = False
+        self.wrote_files = False
+        self.processes_touched = False
+
+    def run(self) -> int:
+        self.log.event("apply.begin", source=self.old_name or "none", to=self.theme.qualified)
+        self.preflight()
+        if "sway" in self.options.steps():
+            check_sway_config(self.ctx, self.theme, self.log)
+        try:
+            if not self.dry:
+                self.theme = refresh_view(self.ctx, self.theme, self.log)
+                self.ledger.skipped = self.probe.skipped()
+            for step in self.options.steps():
+                getattr(self, f"step_{step}")()
+        except (ToolError, OSError) as err:
+            return self.recover(err)
+        except BaseException as err:  # KeyboardInterrupt and friends: undo, then let it propagate
+            self.recover(err)
+            raise
+        finally:
+            if not self.dry:
+                self.ledger.save()
+        if not self.dry:
+            self.reload_kept_processes()
+        self.log.event("apply.done", to=self.theme.qualified)
+        if "system" not in self.options.steps() and self._sddm_pending():
+            print("system steps pending; rerun with --system to print the sudo commands")
+        return 0
+
+    def reload_kept_processes(self) -> None:
+        """Run `reload` for each process this apply left running: a retargeted symlink is easy to miss."""
+        runner = Processes(self.ctx, self.log, self.theme, probe=self.probe)
+        for proc in runner.usable:
+            if proc.reload and proc.name not in self.started and runner.is_alive(proc):
+                runner.reload(proc)
+
+    # -- preflight -----------------------------------------------------------
+
+    def preflight(self) -> None:
+        """Every check that can fail before anything outside the theme's generated/ changes."""
+        self.preflight_requirements()
+        self.preflight_build()
+        self.preflight_view()
+        manifest = self.theme.manifest
+        for entry in manifest.links:
+            self.source(entry.src, "source")
+        for entry in manifest.copies:
+            self.copy_source(entry.src)
+        for entry in (*manifest.links, *manifest.copies):
+            if self.probe.usable(entry):
+                self.check_parents(entry.dest)
+        for rel in (manifest.sway_vars, manifest.sway_theme):
+            if rel:
+                self.source(rel, "sway include")
+        if (manifest.sway_vars or manifest.sway_theme) and (self.ctx.home / ".config/sway").is_dir() \
+                and not sway_config_mentions_active(self.ctx):
+            self.log.warn(f"nothing under ~/.config/sway includes {self.ctx.tilde(self.ctx.active_link)}/; "
+                          "sway will not follow the theme (see the README)")
+
+    def preflight_requirements(self) -> None:
+        missing = self.probe.missing_required()
+        if missing:
+            names = ", ".join(req.name + (f" ({req.hint})" if req.hint else "") for req in missing)
+            raise ToolError(f"theme '{self.theme.qualified}' requires what is missing here: {names}; "
+                            f"see: {PROG} check {self.theme.qualified}")
+
+    def preflight_build(self) -> None:
+        """Regenerate generated/ when the theme or a parent has tokens; a failed build stops the apply."""
+        if not self.theme.has_tokens:
+            return
+        if self.dry:
+            self.planned = {*render_templates(self.ctx, self.theme, write=False), theme_json_path(self.theme)}
+            self.log.info("build", f"would build {self.theme.qualified}")
+            return
+        built = build_theme(self.ctx, self.theme)
+        self.log.info("build", f"built {len(built)} generated files", theme=self.theme.qualified)
+
+    def source(self, rel: str, what: str) -> Path:
+        """Where `rel` is found in the theme's layers (or, in a dry run, where the build would write it)."""
+        found = self.theme.resolve(rel)
+        if found is None and self.theme.dir / rel in self.planned:
+            return self.theme.dir / rel
+        return found or self.theme.require(rel, what)
+
+    def copy_source(self, rel: str) -> Path:
+        """`source` for a [[copy]], which must be a file."""
+        src = self.source(rel, "copy source")
+        if src not in self.planned and not src.is_file():
+            raise ToolError(f"theme '{self.theme.qualified}': copy source '{rel}' is not a file")
+        return src
+
+    def check_parents(self, dest: Path) -> None:
+        """Refuse a destination below something that is not a directory, which no write can get past."""
+        for parent in dest.parents:
+            if parent == self.ctx.home:
+                return
+            if os.path.lexists(parent) and not parent.is_dir():
+                raise ToolError(f"cannot put {self.ctx.tilde(dest)} in place: {self.ctx.tilde(parent)} is not a directory")
+
+    def preflight_view(self) -> None:
+        """Refuse when the theme's view holds files of someone else's that the overlay cannot take; a dry
+        run also lists the ones that would move (see `view_strays`)."""
+        if not self.theme.uses_view:
+            return
+        strays = view_strays(self.ctx, self.theme.root(self.ctx))
+        refuse_stuck_strays(self.ctx, strays)
+        if self.dry:
+            move_strays(self.ctx, strays, self.log, dry_run=True)
+
+    # -- steps ---------------------------------------------------------------
+
+    def step_link(self) -> None:
+        links = [entry for entry in self.theme.manifest.links if self._usable(entry, "link")]
+        wanted = {self.ctx.tilde(entry.dest) for entry in links}
+        for key in sorted(set(self.ledger.links) - wanted):
+            self._remove_stale_link(key)
+        for entry in links:
+            key = self.ctx.tilde(entry.dest)
+            target = str(self.theme.root(self.ctx) / entry.src)
+            self.log.info("link", f"link {key} -> {target}", dest=entry.dest, target=target)
+            self._make_room(key, entry.dest, self.ledger.owner(key, entry.dest))
+            if not self.dry:
+                self.ledger.links[key] = target
+                self.ledger.copies.pop(key, None)
+                self.ledger.save()
+                atomic_symlink(target, entry.dest)
+                self.wrote_files = True
+
+    def step_copy(self) -> None:
+        for entry in self.theme.manifest.copies:
+            if not self._usable(entry, "copy"):
+                continue
+            key = self.ctx.tilde(entry.dest)
+            src = self.copy_source(entry.src)
+            self.log.info("copy", f"copy {entry.src} -> {key}", src=src, dest=entry.dest)
+            state = self.ledger.owner(key, entry.dest)
+            if self.dry:
+                self._make_room(key, entry.dest, state)
+                continue
+            digest = sha256_file(src)
+            if state == "ours" and self.ledger.copies.get(key) == digest:
+                continue
+            self._make_room(key, entry.dest, state)
+            self.ledger.copies[key] = digest
+            self.ledger.links.pop(key, None)
+            self.ledger.save()
+            install_file(src, entry.dest)
+            self.wrote_files = True
+
+    def step_sway(self) -> None:
+        if self.dry:
+            self.log.info("flip", f"would point active -> {self.theme.qualified}")
+        else:
+            atomic_symlink(self._active_target(self.theme), self.ctx.active_link)
+            self.flipped = True
+            self.log.info("flip", f"active -> {self.theme.qualified}", to=self.theme.qualified)
+        reload_sway(self.log, self.options.reload, self.dry)
+
+    def step_processes(self) -> None:
+        self.processes_touched = True
+        self.started = reconcile_processes(self.ctx, self.log, self.old, self.theme, self.dry, self.probe)
+
+    def step_gsettings(self) -> None:
+        if self.theme.manifest.gsettings and not self.probe("gsettings"):
+            self.log.info("skip", "skip gsettings: needs gsettings", needs="gsettings")
+            return
+        for schema, keys in self.theme.manifest.gsettings.items():
+            for key, value in keys.items():
+                literal = gvariant_literal(value)
+                self.log.info("gsettings", f"gsettings set {schema} {key} {literal}", schema=schema, key=key)
+                if self.dry:
+                    continue
+                self._remember_gsetting(schema, key)
+                result = run_tool(["gsettings", "set", schema, key, literal])
+                if result.returncode != 0:
+                    raise ToolError(f"gsettings set {schema} {key} failed: {result.stderr.strip()}")
+
+    def step_system(self) -> None:
+        name = self.theme.manifest.sddm_theme
+        ships = sddm_source(self.ctx, self.theme) is not None
+        if ships and sddm_theme_before(self.ctx, self.ledger, name) == "present":
+            self.log.warn(f"{SDDM_THEMES_DIR}/{name} was there before {PROG}, so no command copies the theme's "
+                          f"sddm/{name} over it; give the theme's login screen a name of its own")
+        commands = system_commands(self.ctx, self.theme, self.ledger)
+        if not commands:
+            print("no system steps pending for this theme")
+            return
+        print(f"Run these by hand ({PROG} never runs them):")
+        for command in commands:
+            print(f"  {command}")
+        if not self.dry:
+            self._remember_sddm_theme()
+        self.log.event("system.print", theme=self.theme.qualified)
+
+    # -- helpers -------------------------------------------------------------
+
+    def _usable(self, entry: FileEntry, kind: str) -> bool:
+        if self.probe.usable(entry):
+            return True
+        self.log.info("skip", f"skip {kind} {self.ctx.tilde(entry.dest)}: needs {entry.needs}",
+                      dest=entry.dest, needs=entry.needs)
+        return False
+
+    def _make_room(self, key: str, dest: Path, state: str) -> None:
+        """Before a write to `dest`: record once what was there first, keep a foreign original as
+        <dest>.bak unless that name is taken, and clear the way; a directory still at `dest` is deleted.
+
+        `state` is `Ledger.owner`'s answer for `dest`. Nothing at a destination the tool wrote is
+        ever saved. The ledger is on disk before anything moves.
+        """
+        bak = backup_path(dest)
+        taken = os.path.lexists(bak)
+        if not self.dry:
+            if state in ("absent", "foreign"):
+                self.ledger.originals.setdefault(key, "absent" if state == "absent" else "replaced" if taken else "bak")
+            self._note_new_dirs(dest)
+            self.ledger.save()
+        deleted = " (a directory: it is deleted)" if _is_real_dir(dest) else ""
+        if state == "changed":
+            self.log.warn(f"{key} changed since {PROG} wrote it; replacing it{deleted}")
+        elif state == "foreign" and taken:
+            self.log.warn(f"{self.ctx.tilde(bak)} already exists, so no second copy is kept; replacing {key}{deleted}")
+        elif state == "foreign":
+            self.log.info("backup", f"save {key} as {self.ctx.tilde(bak)}", dest=dest)
+            if not self.dry:
+                os.rename(dest, bak)
+        if _is_real_dir(dest) and not self.dry:
+            shutil.rmtree(dest)
+
+    def _note_new_dirs(self, dest: Path) -> None:
+        """Record the directories a write to `dest` is about to create, so rollback can remove them."""
+        parent = dest.parent
+        while parent != self.ctx.home and not os.path.lexists(parent):
+            key = self.ctx.tilde(parent)
+            if key not in self.ledger.made_dirs:
+                self.ledger.made_dirs.append(key)
+            parent = parent.parent
+
+    def _remember_gsetting(self, schema: str, key: str) -> None:
+        """Record the value a key has before this tool first changes it."""
+        if key in self.ledger.gsettings.get(schema, {}):
+            return
+        result = run_tool(["gsettings", "get", schema, key])
+        if result.returncode != 0:
+            raise ToolError(f"gsettings get {schema} {key} failed: {result.stderr.strip()}")
+        self.ledger.gsettings.setdefault(schema, {})[key] = result.stdout.strip()
+        self.ledger.save()
+
+    def _remember_sddm_theme(self) -> None:
+        """Record once whether the login screen theme directory existed before its copy command was printed."""
+        name = self.theme.manifest.sddm_theme
+        if name in self.ledger.sddm_themes or sddm_source(self.ctx, self.theme) is None:
+            return
+        self.ledger.sddm_themes[name] = sddm_theme_before(self.ctx, self.ledger, name)
+        self.ledger.save()
+
+    def _active_target(self, theme: Theme) -> str:
+        """The `active` link's target: `<set>/<theme>` for a theme read in place, else its view's path."""
+        return str(theme.root(self.ctx)) if theme.uses_view else theme.qualified
+
+    def _sddm_pending(self) -> bool:
+        wanted = self.theme.manifest.sddm_theme
+        return bool(wanted) and effective_sddm_theme(self.ctx) != wanted
+
+    def _remove_stale_link(self, key: str) -> None:
+        """Take off a link the new theme does not declare, and put back the original it replaced.
+
+        The ledger then forgets the destination, unless its original still waits in <dest>.bak
+        because something new is in the way.
+        """
+        dest, bak = self.ctx.untilde(key), backup_path(self.ctx.untilde(key))
+        ours = dest.is_symlink() and os.readlink(dest) == self.ledger.links[key]
+        free = ours or not os.path.lexists(dest)
+        if ours:
+            self.log.info("link.remove", f"remove stale link {key}", dest=dest)
+            if not self.dry:
+                dest.unlink()
+        elif not free:
+            self.log.info("link.keep", f"leave {key} in place: it changed since {PROG} linked it", dest=dest)
+        if not self.dry:
+            del self.ledger.links[key]
+            self.ledger.save()
+        if free and self.ledger.originals.get(key) == "bak" and os.path.lexists(bak):
+            self.log.info("link.restore", f"put back {key} from {self.ctx.tilde(bak)}", dest=dest)
+            if not self.dry:
+                os.rename(bak, dest)
+        if not self.dry and (self.ledger.originals.get(key) != "bak" or not os.path.lexists(bak)):
+            self.ledger.originals.pop(key, None)
+
+    def recover(self, err: BaseException) -> int:
+        """Undo a failed apply: flip `active` back, reload, and restart the old processes."""
+        self.log.event("apply.failed", error=err)
+        print(f"{PROG}: error: {err or type(err).__name__}", file=sys.stderr)
+        if self.flipped:
+            self._flip_back()
+        hint = ""
+        if self.wrote_files and self.old is not None:
+            hint = f"; files it wrote stay in place: run '{PROG} apply {self.old.qualified}' to rewrite them"
+        print(f"apply of '{self.theme.qualified}' failed{hint}", file=sys.stderr)
+        return 1
+
+    def _flip_back(self) -> None:
+        print(f"flipping back to {self.old_name or 'no theme'}", file=sys.stderr)
+        try:
+            if self.old is not None:
+                self.old = refresh_view(self.ctx, self.old, self.log)
+        except (ToolError, OSError) as err:   # its view is still there as it was: flip back to it anyway
+            self.log.warn(f"the view of {self.old_name} was not rebuilt: {err}")
+        try:
+            if self.old_target is not None:
+                atomic_symlink(self.old_target, self.ctx.active_link)
+            else:
+                self.ctx.active_link.unlink()
+            self.log.event("flip.back", to=self.old_name or "none")
+            reload_sway(self.log, self.options.reload)
+            if self.processes_touched and self.old is not None:
+                reconcile_processes(self.ctx, self.log, self.theme, self.old)
+        except (ToolError, OSError) as err:
+            self.log.warn(f"recovery incomplete: {err}")
+
+
+def run_apply(ctx: Context, name: str, options: ApplyOptions) -> int:
+    theme = load_theme(ctx, name)
+    if options.dry_run:
+        return ApplyRun(ctx, theme, options).run()
+    with state_lock(ctx):
+        return ApplyRun(ctx, theme, options).run()
+
+
+# --------------------------------------------------------------------------- #
+# rollback
+
+
+class Rollback:
+    """One `sway-themectl rollback`: take off everything the ledger says the tool put on.
+
+    Only what is still exactly as the tool left it is removed; anything else stays and is reported.
+    """
+
+    def __init__(self, ctx: Context, dry_run: bool):
+        self.ctx, self.dry = ctx, dry_run
+        self.log = Log(None if dry_run else ctx.journal_path, dry_run)
+        self.ledger = Ledger(ctx.ledger_path)
+        self.removed: set[Path] = set()   # what this run removes (or, in a dry run, would remove)
+
+    def pending(self) -> bool:
+        return not self.ledger.is_empty() or self.ctx.active_link.is_symlink() or self.ctx.views_dir.exists()
+
+    def summary(self) -> str:
+        saved = sum(1 for before in self.ledger.originals.values() if before == "bak")
+        settings = sum(len(keys) for keys in self.ledger.gsettings.values())
+        return (f"Stop the active theme's processes, remove {len(self.ledger.links)} links and "
+                f"{len(self.ledger.copies)} copied files, put back {saved} saved originals and {settings} settings, "
+                f"and remove {self.ctx.tilde(self.ctx.active_link)}?")
+
+    def run(self) -> None:
+        self.log.event("rollback.begin")
+        self.stop_processes()
+        self.remove_links()
+        self.remove_copies()
+        self.remove_made_dirs()       # first: a directory the tool made may stand where an original goes back
+        self.restore_originals()
+        self.restore_gsettings()
+        self.remove_active()
+        if not self.dry:
+            self.ledger.clear()
+        self.log.event("rollback.done")
+
+    def stop_processes(self) -> None:
+        theme = load_active(self.ctx, self.log)
+        if theme is not None:
+            Processes(self.ctx, self.log, theme, self.dry).stop_all()
+
+    def remove_links(self) -> None:
+        for key, target in sorted(self.ledger.links.items()):
+            dest = self.ctx.untilde(key)
+            if dest.is_symlink() and os.readlink(dest) == target:
+                self._remove(dest, f"remove link {key}", dest.unlink)
+            elif os.path.lexists(dest):
+                self.log.info("rollback.keep", f"leave {key} in place: it no longer points where {PROG} pointed it")
+
+    def remove_copies(self) -> None:
+        for key, digest in sorted(self.ledger.copies.items()):
+            dest = self.ctx.untilde(key)
+            if _is_plain_file(dest) and sha256_file(dest) == digest:
+                self._remove(dest, f"remove {key}", dest.unlink)
+            elif os.path.lexists(dest):
+                self.log.info("rollback.keep", f"leave {key} in place: it changed since {PROG} wrote it")
+
+    def restore_originals(self) -> None:
+        """Rename back each <dest>.bak recorded as the tool's ("bak"); one that was there before it ("replaced") stays."""
+        for key, before in sorted(self.ledger.originals.items()):
+            dest = self.ctx.untilde(key)
+            bak = backup_path(dest)
+            bak_key = self.ctx.tilde(bak)
+            if before == "replaced":
+                self.log.info("rollback.keep", f"the original {key} was not kept, because {bak_key} was there "
+                                               f"already; {bak_key} stays as it is")
+            elif before != "bak":
+                continue
+            elif not os.path.lexists(bak):
+                self.log.info("rollback.keep", f"no {bak_key} to put back")
+            elif self._exists(dest):
+                self.log.info("rollback.keep", f"leave {bak_key} in place: {key} is in the way")
+            else:
+                self.log.info("rollback.restore", f"put back {key} from {bak_key}")
+                if not self.dry:
+                    os.rename(bak, dest)
+
+    def remove_made_dirs(self) -> None:
+        for key in sorted(self.ledger.made_dirs, key=lambda k: k.count("/"), reverse=True):
+            path = self.ctx.untilde(key)
+            if _is_real_dir(path) and all(path / name in self.removed for name in os.listdir(path)):
+                self._remove(path, f"remove empty directory {key}", path.rmdir)
+
+    def restore_gsettings(self) -> None:
+        for schema, keys in sorted(self.ledger.gsettings.items()):
+            for key, value in sorted(keys.items()):
+                self.log.info("rollback.gsettings", f"gsettings set {schema} {key} {value}")
+                if self.dry:
+                    continue
+                try:
+                    restored = run_tool(["gsettings", "set", schema, key, value]).returncode == 0
+                except ToolError:
+                    restored = False
+                if not restored:
+                    self.log.warn(f"could not restore {schema} {key}; run by hand: "
+                                  f"gsettings set {schema} {key} {shlex.quote(value)}")
+
+    def remove_active(self) -> None:
+        """Remove `active` and the views, first moving into the overlay what others put in the views.
+
+        When the overlay already has something in the place of one of those files, the views stay.
+        """
+        active, views = self.ctx.active_link, self.ctx.views_dir
+        if active.is_symlink():
+            self._remove(active, f"remove {self.ctx.tilde(active)}", active.unlink)
+        if not views.is_dir():
+            return
+        stuck = []
+        for view in list_views(self.ctx):
+            strays = view_strays(self.ctx, view)
+            stuck += stuck_strays(strays)
+            move_strays(self.ctx, [stray for stray in strays if stray not in stuck], self.log, self.dry)
+        if stuck:
+            pairs = ", ".join(f"{self.ctx.tilde(entry)} (the overlay has {self.ctx.tilde(home)})" for entry, home in stuck)
+            self.log.info("rollback.keep", f"leave the merged views in {self.ctx.tilde(views)} in place: "
+                                           f"they hold files {PROG} did not put there: {pairs}")
+            return
+        self._remove(views, f"remove the merged views in {self.ctx.tilde(views)}", lambda: shutil.rmtree(views))
+
+    def _exists(self, path: Path) -> bool:
+        return path not in self.removed and os.path.lexists(path)
+
+    def _remove(self, path: Path, message: str, action: Callable[[], None]) -> None:
+        self.removed.add(path)
+        self.log.info("rollback.remove", message)
+        if not self.dry:
+            action()
+
+
+def cmd_rollback(ctx: Context, args: argparse.Namespace) -> int:
+    with contextlib.nullcontext() if args.dry_run else state_lock(ctx):
+        run = Rollback(ctx, args.dry_run)
+        if run.pending():
+            confirm(run.summary(), args.yes or args.dry_run)
+            run.run()
+        else:
+            print("nothing to roll back")
+    commands = login_screen_undo(ctx, run.ledger)
+    if commands:
+        print(f"To undo the login screen step, run these by hand ({PROG} never runs them):")
+        for command in commands:
+            print(f"  {command}")
+    print(f"Your sway configuration may still include files under {ctx.tilde(ctx.active_link)}/; "
+          "remove those lines if you no longer use it.")
+    return 0
+
+
+# --------------------------------------------------------------------------- #
+# Other commands
+
+
+def cmd_list(ctx: Context, args: argparse.Namespace) -> int:
+    active = current_name(ctx)
+    for name in list_themes(ctx):
+        print(f"{'*' if name == active else ' '} {name}")
+    return 0
+
+
+def cmd_current(ctx: Context, args: argparse.Namespace) -> int:
+    print(current_name(ctx) or "none")
+    return 0
+
+
+def cmd_status(ctx: Context, args: argparse.Namespace) -> int:
+    log = Log(None)
+    theme = load_active(ctx, log)
+    name = current_name(ctx)
+    print(f"active: {name or 'none'}" + (f" (extends {theme.manifest.extends})" if theme and theme.manifest.extends else ""))
+    if theme is not None:
+        runner = Processes(ctx, log, theme)
+        for proc in theme.manifest.processes:
+            state = ("alive" if runner.is_alive(proc) else "NOT running") if runner.probe.usable(proc) \
+                else f"skipped (needs {proc.needs})"
+            print(f"  process {proc.name}: {state}")
+        lines = runner.probe.report()
+        print("requirements:" + ("" if lines else " none"))
+        for line in lines:
+            print(f"  {line}")
+    ledger = Ledger(ctx.ledger_path)
+    print("skipped at the last apply:" + ("" if ledger.skipped else " none"))
+    for entry in ledger.skipped:
+        print(f"  {entry}")
+    drift = ledger.drift(ctx)
+    print("ledger drift: " + (", ".join(drift) if drift else "none"))
+    print("system: " + _system_status(ctx, theme))
+    return 0
+
+
+def _system_status(ctx: Context, theme: Theme | None) -> str:
+    wanted = theme.manifest.sddm_theme if theme else ""
+    if not wanted:
+        return "no pending steps"
+    effective = effective_sddm_theme(ctx)
+    if effective == wanted:
+        return f"sddm_theme '{wanted}' in sync"
+    return f"PENDING sddm_theme '{wanted}' (effective: {effective or 'none'}); run: {PROG} apply {theme.qualified} --system"
+
+
+def cmd_check(ctx: Context, args: argparse.Namespace) -> int:
+    theme = load_theme(ctx, args.name)
+    probe = Probe(ctx, theme)
+    lines = probe.report()
+    if not lines:
+        print(f"{theme.qualified} declares no requirements")
+    for line in lines:
+        print(line)
+    return 1 if probe.missing_required() else 0
+
+
+def cmd_apply(ctx: Context, args: argparse.Namespace) -> int:
+    options = ApplyOptions(tuple(args.only), args.system, args.dry_run, not args.no_reload)
+    return run_apply(ctx, args.name, options)
+
+
+def _active_runner(ctx: Context) -> Processes:
+    log = Log(ctx.journal_path)
+    theme = load_active(ctx, log)
+    if theme is None:
+        raise ToolError("no active theme")
+    return Processes(ctx, log, theme)
+
+
+def cmd_start(ctx: Context, args: argparse.Namespace) -> int:
+    _active_runner(ctx).start_missing()
+    return 0
+
+
+def cmd_stop(ctx: Context, args: argparse.Namespace) -> int:
+    _active_runner(ctx).stop_all()
+    return 0
+
+
+def _new_location(ctx: Context, ref: str, source: Theme | None) -> tuple[str, str]:
+    """(set, theme) for a new theme: as named, else the source's set, else the only set there is."""
+    if "/" in ref:
+        return split_qualified(ref)
+    check_name(ref)
+    if source is not None:
+        return source.set_name, ref
+    sets = list_sets(ctx)
+    if len(sets) == 1:
+        return sets[0], ref
+    raise ToolError(f"name the set for the new theme as <set>/{ref} (sets: {', '.join(sets) or 'none yet'})")
+
+
+def cmd_new(ctx: Context, args: argparse.Namespace) -> int:
+    source = load_theme(ctx, args.source) if args.source else None
+    set_name, name = _new_location(ctx, args.name, source)
+    target = ctx.themes_dir / set_name / name
+    if target.exists():
+        raise ToolError(f"{target} already exists")
+    if source is not None:
+        shutil.copytree(source.dir, target, ignore=shutil.ignore_patterns("generated", ".git", "__pycache__"),
+                        ignore_dangling_symlinks=True)
+        manifest = target / "theme.toml"
+        manifest.write_text(re.sub(r'(?m)^name\s*=.*$', f'name = "{name}"', manifest.read_text(encoding="utf-8"), count=1),
+                            encoding="utf-8")
+    else:
+        _write_skeleton(target, name)
+    print(f"created {target}")
+    return 0
+
+
+SKELETON_FILES = {
+    "theme.toml": 'schema = 1\nname = "{name}"\ndescription = ""\nextends = ""\n\n'
+                  '[sway]\nvars = "sway/vars.conf"\ntheme = "sway/theme.conf"\n',
+    "tokens.json": '{{\n  "color": {{"background": "#000000", "foreground": "#ffffff", "accent": "#ff9900"}}\n}}\n',
+    "sway/vars.conf": "# Variables (set $x ...) shared by the whole sway config\n",
+    "sway/theme.conf": "# Gaps, borders, colors, and bar for this theme\n",
+}
+
+
+def _write_skeleton(target: Path, name: str) -> None:
+    for rel, text in SKELETON_FILES.items():
+        write_atomic(target / rel, text.format(name=name))
+
+
+def _read_tokens(path: Path) -> dict[str, Any]:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as err:
+        raise ToolError(f"{path}: {err}") from None
+    if not isinstance(data, dict):
+        raise ToolError(f"{path}: must hold a JSON object")
+    return data
+
+
+def merged_tokens(ctx: Context, theme: Theme) -> dict[str, Any]:
+    """tokens.json of every layer, lowest first, then the overlay's tokens.json; nested dicts merge key by key."""
+    if not theme.has_tokens:
+        raise ToolError(f"theme '{theme.qualified}' has no tokens.json (in it or in a theme it extends)")
+    merged: dict[str, Any] = {}
+    for path in (*(layer / TOKENS for layer in reversed(theme.layers)), ctx.overlay_tokens):
+        if path.is_file():
+            _deep_update(merged, _read_tokens(path))
+    return merged
+
+
+def _deep_update(base: dict, extra: dict) -> None:
+    for key, value in extra.items():
+        if isinstance(value, dict) and isinstance(base.get(key), dict):
+            _deep_update(base[key], value)
+        else:
+            base[key] = value
+
+
+def flatten_tokens(tokens: dict[str, Any], prefix: str = "") -> dict[str, str]:
+    """{"color": {"accent": "#f90"}} -> {"color_accent": "#f90"}; non-string leaves become JSON text."""
+    flat: dict[str, str] = {}
+    for key, value in tokens.items():
+        name = prefix + re.sub(r"\W", "_", key)
+        if isinstance(value, dict):
+            flat.update(flatten_tokens(value, name + "_"))
+        else:
+            flat[name] = value if isinstance(value, str) else json.dumps(value)
+    return flat
+
+
+def render_templates(ctx: Context, theme: Theme, write: bool = True) -> list[Path]:
+    """Render the set's templates/**/*.tmpl with the theme's tokens into <theme>/generated/.
+
+    Besides the tokens, every template gets theme_name and three notice paths naming what to edit:
+    source_tokens, source_overlay, and source_template. write=False only validates.
+    """
+    tokens = flatten_tokens(merged_tokens(ctx, theme))
+    tokens.update(theme_name=theme.name, source_tokens=ctx.tilde(theme.dir / TOKENS),
+                  source_overlay=ctx.tilde(ctx.overlay_tokens))
+    templates = theme.templates_dir
+    rendered: dict[Path, str] = {}
+    for template in sorted(templates.rglob("*.tmpl")) if templates.is_dir() else ():
+        rel = template.relative_to(templates).with_suffix("")
+        try:
+            text = string.Template(template.read_text(encoding="utf-8")).substitute(
+                tokens, source_template=ctx.tilde(template))
+        except (KeyError, ValueError) as err:
+            raise ToolError(f"{template}: undefined or invalid token {err}") from None
+        rendered[theme.dir / "generated" / rel] = text
+    if write:
+        for out, text in rendered.items():
+            write_atomic(out, text)
+    return list(rendered)
+
+
+def run_build_hooks(theme: Theme) -> None:
+    """Run each manifest `[build] post` argv in the theme dir with THEME_DIR set; non-zero exit is an error."""
+    env = {**os.environ, "THEME_DIR": str(theme.dir)}
+    for argv in theme.manifest.build_post:
+        result = run_tool(argv, env=env, cwd=theme.dir)
+        if result.returncode != 0:
+            detail = (result.stderr or result.stdout).strip()
+            raise ToolError(f"build hook `{shlex.join(argv)}` exited {result.returncode}"
+                            + (f":\n{detail}" if detail else ""))
+
+
+def theme_json_path(theme: Theme) -> Path:
+    return theme.dir / "generated" / "theme.json"
+
+
+def write_theme_json(ctx: Context, theme: Theme) -> Path:
+    """Write generated/theme.json: the merged tokens verbatim, so nested or optional keys reach consumers without a template."""
+    out = theme_json_path(theme)
+    data = {**merged_tokens(ctx, theme), "name": theme.name}   # after the merge: a parent's tokens may carry its own name
+    write_atomic(out, json.dumps(data, indent=2) + "\n")
+    return out
+
+
+def build_theme(ctx: Context, theme: Theme) -> list[Path]:
+    """Render the templates and theme.json, then run the post hooks; returns the written files."""
+    written = render_templates(ctx, theme)
+    written.append(write_theme_json(ctx, theme))
+    run_build_hooks(theme)
+    return written
+
+
+def cmd_build(ctx: Context, args: argparse.Namespace) -> int:
+    theme = load_theme(ctx, args.name)
+    for path in build_theme(ctx, theme):
+        print(f"generated {path}")
+    refresh_view(ctx, theme, Log(ctx.journal_path))
+    return 0
+
+
+def cmd_pick(ctx: Context, args: argparse.Namespace) -> int:
+    names = list_themes(ctx)
+    if not names:
+        raise ToolError("no themes found")
+    menu = shlex.split(os.environ.get("SWAY_THEMECTL_MENU", "")) or list(DEFAULT_MENU)
+    choice = run_tool(menu, stdin="\n".join(names) + "\n")
+    selected = choice.stdout.strip()
+    if choice.returncode != 0 or not selected:
+        return 0
+    return run_apply(ctx, selected, ApplyOptions())
+
+
+# --------------------------------------------------------------------------- #
+# CLI
+
+
+def csv_steps(text: str) -> list[str]:
+    steps = [part.strip() for part in text.split(",") if part.strip()]
+    unknown = [step for step in steps if step not in STEPS]
+    if unknown or not steps:
+        raise argparse.ArgumentTypeError(f"unknown step(s) {', '.join(unknown) or text!r}; choose from {', '.join(STEPS)}")
+    return steps
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog=PROG, description="Switch sway desktop themes.")
+    sub = parser.add_subparsers(dest="command", required=True, metavar="command")
+
+    def add(name: str, handler: Callable, help_text: str) -> argparse.ArgumentParser:
+        command = sub.add_parser(name, help=help_text, description=help_text)
+        command.set_defaults(handler=handler)
+        return command
+
+    theme_help = "a theme name, or <set>/<theme>"
+    add("list", cmd_list, "list themes as <set>/<theme> (* = active)")
+    add("current", cmd_current, "print the active theme as <set>/<theme>")
+    add("status", cmd_status, "show the active theme's processes and requirements, what the last apply skipped, "
+                              "ledger drift, and pending system steps")
+    check = add("check", cmd_check, "show which of a theme's requirements this machine has; changes nothing")
+    check.add_argument("name", help=theme_help)
+    apply = add("apply", cmd_apply, "switch to a theme")
+    apply.add_argument("name", help=theme_help)
+    apply.add_argument("--only", type=csv_steps, default=[], metavar="STEPS",
+                       help=f"comma list of: {','.join(STEPS)}")
+    apply.add_argument("--system", action="store_true", help="print the sudo commands for the root steps")
+    apply.add_argument("--dry-run", action="store_true", help="show the plan; write nothing")
+    apply.add_argument("--no-reload", action="store_true", help="do not run swaymsg reload")
+    add("start", cmd_start, "start the active theme's processes")
+    add("stop", cmd_stop, "stop the active theme's processes")
+    rollback = add("rollback", cmd_rollback, "take the tool off: remove what it wrote and put back what was there")
+    rollback.add_argument("--dry-run", action="store_true", help="show what would happen; write nothing")
+    rollback.add_argument("--yes", action="store_true", help="skip the confirmation")
+    new = add("new", cmd_new, "scaffold a theme")
+    new.add_argument("name", help="<set>/<theme>, or a bare name when the set is clear")
+    new.add_argument("--from", dest="source", metavar="THEME", help="copy an existing theme")
+    build = add("build", cmd_build, "render the set's templates with the theme's tokens into generated/")
+    build.add_argument("name", help=theme_help)
+    add("pick", cmd_pick, "choose a theme from a menu (rofi, or $SWAY_THEMECTL_MENU), then apply it")
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    try:
+        return args.handler(Context.from_environment(), args) or 0
+    except ToolError as err:
+        print(f"{PROG}: error: {err}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main())
