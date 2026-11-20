@@ -189,7 +189,7 @@ class RecoveryTests(ToolCase):
 
     def test_failed_apply_keeps_what_the_ledger_learned(self):
         self.ctl("apply", "beta", expect=1, SWAYSOCK="/nonexistent", STUB_EXIT_SWAYMSG="1")
-        self.assertEqual(self.ledger()["originals"]["~/.config/gtk-3.0/settings.ini"], "bak")
+        self.assertEqual(self.ledger()["originals"]["~/.config/gtk-3.0/settings.ini"], "~/.config/gtk-3.0/settings.ini.bak")
 
     def test_keyboard_interrupt_after_the_flip_flips_back(self):
         self.ctl("apply", "beta")

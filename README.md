@@ -10,7 +10,7 @@ sway-themectl does these things:
 
 - It builds each theme's generated files from templates and a JSON file of design tokens, such as colours, fonts, and sizes.
 - It points `~/.config/themes/active` at the theme you choose, so any configuration file that includes a path under it follows the theme.
-- It links or copies files from the theme into place. Before it replaces a file of yours, it keeps it as `<file>.bak`.
+- It links or copies files from the theme into place. Before it replaces a file or directory of yours, it renames it to `<name>.bak`. It never deletes one.
 - It starts and stops the programs a theme runs, such as a bar or a notification daemon.
 - It changes GTK settings with `gsettings`.
 - It checks the new sway configuration with `sway -C` before the switch, and switches back if a later step fails.
@@ -376,11 +376,11 @@ If a step fails after `active` has moved, the tool points `active` back at the o
 Before apply puts something at a destination, it asks the ledger whether the tool wrote what is there now.
 
 - **Nothing is there.** The ledger records the destination as `absent`.
-- **Something the tool did not write is there**, whether a file, a directory, or a symlink. The tool renames it to `<dest>.bak`, beside it, and the ledger records `bak`. If `<dest>.bak` already exists, it is never overwritten: the destination is replaced, one line says that no second copy was kept, and the ledger records `replaced`. A directory replaced this way is deleted.
+- **Something the tool did not write is there**, whether a file, a directory, or a symlink. The tool renames it to `<dest>.bak`, beside it, and the ledger records that name. If `<dest>.bak` already exists, it is never overwritten: the tool adds another `.bak`, as in `<dest>.bak.bak`, until the name is free. Nothing of yours is ever deleted to make room.
 - **What the tool wrote is there, unchanged.** It is replaced, and nothing is saved.
-- **Something else is where the tool wrote.** A copy has changed since, a link points somewhere else, or a file, a directory, or a symlink has taken the place of what the tool wrote. It is replaced with a one-line notice, and nothing is saved. A directory there is deleted. To keep a change of your own, put it in the overlay.
+- **Something else is where the tool wrote.** A copy has changed since, a link points somewhere else, or a file or a symlink has taken the place of what the tool wrote. It is replaced with a one-line notice, and nothing is saved. To keep a change of your own, put it in the overlay. A directory there is the exception: the tool never deletes a directory, so it renames it aside to the first free backup name and says so. That directory is your later work, not the original, so rollback leaves it where it was put.
 
-The ledger records `absent`, `bak`, or `replaced` once for each destination and never changes it, so the first original is the one rollback puts back. The one exception is a link that a later theme drops: its original goes back at once, as described in "What apply does", and the ledger forgets that destination. The ledger also lists the directories the tool creates to hold destinations.
+The ledger records, once for each destination, either `absent` or the name the original was renamed to, and never changes it, so the first original is the one rollback puts back. The one exception is a link that a later theme drops: its original goes back at once, as described in "What apply does", and the ledger forgets that destination. The ledger also lists the directories the tool creates to hold destinations.
 
 Before the gsettings step first changes a key, the ledger records the key's old value, from `gsettings get`. This also happens once.
 
@@ -393,7 +393,7 @@ The tool saves the ledger before each change it makes. So if an apply is killed 
 1. It stops the active theme's processes.
 2. It removes each link and copied file in the ledger, but only where it is still what the tool wrote: a link that still points where the tool pointed it, or a copy whose content still matches. Anything else stays in place, and the tool says so.
 3. It removes the directories it created to hold destinations, if they are now empty.
-4. For each destination the ledger records as `bak`, it renames `<dest>.bak` back to `<dest>`. If something is still at `<dest>`, the `.bak` stays, and the tool says so. For a destination recorded as `replaced`, it says that the original was not kept, and leaves the `.bak` that was there before it alone.
+4. For each destination whose original the ledger recorded, it renames the backup back to `<dest>`. If something is still at `<dest>`, the backup stays where it is, and the tool says so.
 5. It sets each recorded gsettings key back to its old value. If that fails, it prints the command to run by hand.
 6. It removes `~/.config/themes/active` and the merged views, and clears the ledger. Files that others put in a view go to the overlay first, as described in "Inheritance and the overlay".
 
@@ -403,7 +403,7 @@ Last, it prints the root commands that undo the login screen step, if that step 
 
 Rollback does not start the programs that ran before the first apply. It leaves your theme sets, your overlay, the `generated/` directories, the journal, and the process logs in place. The only change it makes to the overlay is to add the files it moves out of the views. After a rollback, the next apply starts a fresh ledger.
 
-If a destination's `.bak` existed before the tool first replaced it, the original was not kept, so rollback cannot put it back. That older `.bak` stays where it is, untouched.
+A `.bak` that was already beside a destination before the tool first wrote there is not the tool's. Rollback leaves it untouched and puts the original back from the longer name it was given.
 
 ## The login screen
 

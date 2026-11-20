@@ -206,9 +206,12 @@ def atomic_symlink(target: str | Path, link: Path) -> None:
     os.replace(tmp, link)
 
 
-def backup_path(dest: Path) -> Path:
-    """Where the original at `dest` is kept: `<dest>.bak`, beside it."""
-    return dest.with_name(dest.name + ".bak")
+def free_backup_path(dest: Path) -> Path:
+    """Where to keep what is at `dest`: `<dest>.bak` beside it, or with more `.bak`s until the name is free."""
+    bak = dest.with_name(dest.name + ".bak")
+    while os.path.lexists(bak):
+        bak = bak.with_name(bak.name + ".bak")
+    return bak
 
 
 def check_name(name: str, what: str = "theme name") -> str:
@@ -818,9 +821,9 @@ class Ledger:
 
     Keys are `~/` paths. `copies` maps a copied file to its sha256 and `links` a link to its
     target. `originals` says, once per destination and never updated, what was there before:
-    nothing ("absent"), something now kept as <dest>.bak ("bak"), or something replaced without
-    a copy because <dest>.bak was already taken ("replaced"). A destination the tool takes off
-    again before rollback, a stale link, leaves `originals` once nothing of it waits in a .bak.
+    nothing ("absent"), or the `~/` path the original was renamed to, <dest>.bak unless that name
+    was taken. A destination the tool takes off again before rollback, a stale link, leaves
+    `originals` once nothing of it waits in its backup.
     `made_dirs` lists the directories created for destinations. `gsettings` holds each key's
     value from before its first change, and `sddm_themes` whether each login screen theme
     directory existed before its copy command was first printed. `skipped` lists the entries the
@@ -1401,30 +1404,31 @@ class ApplyRun:
         return False
 
     def _make_room(self, key: str, dest: Path, state: str) -> None:
-        """Before a write to `dest`: record once what was there first, keep a foreign original as
-        <dest>.bak unless that name is taken, and clear the way; a directory still at `dest` is deleted.
+        """Before a write to `dest`: record once what was there first, and clear the way without
+        deleting anything of the user's.
 
-        `state` is `Ledger.owner`'s answer for `dest`. Nothing at a destination the tool wrote is
-        ever saved. The ledger is on disk before anything moves.
+        `state` is `Ledger.owner`'s answer for `dest`. Something the tool never wrote ("foreign") is
+        renamed to the first free backup name, and the ledger remembers that name as the original.
+        Something that took the place of what the tool wrote ("changed") is left for the write to
+        replace, unless it is a directory: that is renamed aside the same way, though it is not the
+        original and rollback leaves it where it is put. The ledger is on disk before anything moves.
         """
-        bak = backup_path(dest)
-        taken = os.path.lexists(bak)
+        keep = state == "foreign" or (state == "changed" and _is_real_dir(dest))
+        bak = free_backup_path(dest) if keep else None
         if not self.dry:
             if state in ("absent", "foreign"):
-                self.ledger.originals.setdefault(key, "absent" if state == "absent" else "replaced" if taken else "bak")
+                self.ledger.originals.setdefault(key, "absent" if state == "absent" else self.ctx.tilde(bak))
             self._note_new_dirs(dest)
             self.ledger.save()
-        deleted = " (a directory: it is deleted)" if _is_real_dir(dest) else ""
-        if state == "changed":
-            self.log.warn(f"{key} changed since {PROG} wrote it; replacing it{deleted}")
-        elif state == "foreign" and taken:
-            self.log.warn(f"{self.ctx.tilde(bak)} already exists, so no second copy is kept; replacing {key}{deleted}")
-        elif state == "foreign":
+        if state == "foreign":
             self.log.info("backup", f"save {key} as {self.ctx.tilde(bak)}", dest=dest)
-            if not self.dry:
-                os.rename(dest, bak)
-        if _is_real_dir(dest) and not self.dry:
-            shutil.rmtree(dest)
+        elif keep:
+            self.log.warn(f"a directory has taken the place of {key}, which {PROG} wrote; "
+                          f"keeping it as {self.ctx.tilde(bak)}")
+        elif state == "changed":
+            self.log.warn(f"{key} changed since {PROG} wrote it; replacing it")
+        if keep and not self.dry:
+            os.rename(dest, bak)
 
     def _note_new_dirs(self, dest: Path) -> None:
         """Record the directories a write to `dest` is about to create, so rollback can remove them."""
@@ -1464,10 +1468,12 @@ class ApplyRun:
     def _remove_stale_link(self, key: str) -> None:
         """Take off a link the new theme does not declare, and put back the original it replaced.
 
-        The ledger then forgets the destination, unless its original still waits in <dest>.bak
+        The ledger then forgets the destination, unless its original still waits in its backup
         because something new is in the way.
         """
-        dest, bak = self.ctx.untilde(key), backup_path(self.ctx.untilde(key))
+        dest = self.ctx.untilde(key)
+        recorded = self.ledger.originals.get(key, "absent")
+        bak = None if recorded == "absent" else self.ctx.untilde(recorded)
         ours = dest.is_symlink() and os.readlink(dest) == self.ledger.links[key]
         free = ours or not os.path.lexists(dest)
         if ours:
@@ -1479,11 +1485,13 @@ class ApplyRun:
         if not self.dry:
             del self.ledger.links[key]
             self.ledger.save()
-        if free and self.ledger.originals.get(key) == "bak" and os.path.lexists(bak):
-            self.log.info("link.restore", f"put back {key} from {self.ctx.tilde(bak)}", dest=dest)
+        waiting = bak is not None and os.path.lexists(bak)
+        if free and waiting:
+            self.log.info("link.restore", f"put back {key} from {recorded}", dest=dest)
             if not self.dry:
                 os.rename(bak, dest)
-        if not self.dry and (self.ledger.originals.get(key) != "bak" or not os.path.lexists(bak)):
+                waiting = False
+        if not self.dry and not waiting:
             self.ledger.originals.pop(key, None)
 
     def recover(self, err: BaseException) -> int:
@@ -1546,7 +1554,7 @@ class Rollback:
         return not self.ledger.is_empty() or self.ctx.active_link.is_symlink() or self.ctx.views_dir.exists()
 
     def summary(self) -> str:
-        saved = sum(1 for before in self.ledger.originals.values() if before == "bak")
+        saved = sum(1 for before in self.ledger.originals.values() if before != "absent")
         settings = sum(len(keys) for keys in self.ledger.gsettings.values())
         return (f"Stop the active theme's processes, remove {len(self.ledger.links)} links and "
                 f"{len(self.ledger.copies)} copied files, put back {saved} saved originals and {settings} settings, "
@@ -1587,22 +1595,17 @@ class Rollback:
                 self.log.info("rollback.keep", f"leave {key} in place: it changed since {PROG} wrote it")
 
     def restore_originals(self) -> None:
-        """Rename back each <dest>.bak recorded as the tool's ("bak"); one that was there before it ("replaced") stays."""
+        """Rename each recorded original back from its backup, unless it is gone or something is in the way."""
         for key, before in sorted(self.ledger.originals.items()):
-            dest = self.ctx.untilde(key)
-            bak = backup_path(dest)
-            bak_key = self.ctx.tilde(bak)
-            if before == "replaced":
-                self.log.info("rollback.keep", f"the original {key} was not kept, because {bak_key} was there "
-                                               f"already; {bak_key} stays as it is")
-            elif before != "bak":
+            if before == "absent":
                 continue
-            elif not os.path.lexists(bak):
-                self.log.info("rollback.keep", f"no {bak_key} to put back")
+            dest, bak = self.ctx.untilde(key), self.ctx.untilde(before)
+            if not os.path.lexists(bak):
+                self.log.info("rollback.keep", f"no {before} to put back")
             elif self._exists(dest):
-                self.log.info("rollback.keep", f"leave {bak_key} in place: {key} is in the way")
+                self.log.info("rollback.keep", f"leave {before} in place: {key} is in the way")
             else:
-                self.log.info("rollback.restore", f"put back {key} from {bak_key}")
+                self.log.info("rollback.restore", f"put back {key} from {before}")
                 if not self.dry:
                     os.rename(bak, dest)
 

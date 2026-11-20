@@ -44,23 +44,27 @@ class BackupTests(BackupCase):
         self.assertTrue((self.home / ".config/ctl-link").is_symlink())
         self.assertEqual(self.app_conf(), "tag=alpha\n")
 
-    def test_an_existing_bak_is_never_overwritten(self):
+    def test_an_existing_bak_is_never_overwritten_and_the_original_takes_the_next_free_name(self):
         self.write(self.bak(".config/gtk-3.0/settings.ini"), "older\n")
         result = self.ctl("apply", "alpha")
-        self.assertIn("no second copy is kept; replacing ~/.config/gtk-3.0/settings.ini", result.stderr)
+        self.assertIn("save ~/.config/gtk-3.0/settings.ini as ~/.config/gtk-3.0/settings.ini.bak.bak", result.stdout)
         self.assertEqual(self.bak(".config/gtk-3.0/settings.ini").read_text(), "older\n")
+        self.assertEqual(self.bak(".config/gtk-3.0/settings.ini.bak").read_text(), ORIGINAL_SETTINGS)
         self.assertEqual(self.settings_ini().read_text(), "[Settings]\ngtk-theme-name=alpha\n")
-        self.assertEqual(self.ledger()["originals"]["~/.config/gtk-3.0/settings.ini"], "replaced")
+        self.assertEqual(self.ledger()["originals"]["~/.config/gtk-3.0/settings.ini"],
+                         "~/.config/gtk-3.0/settings.ini.bak.bak")
 
-    def test_a_directory_whose_bak_is_taken_is_replaced(self):
+    def test_a_directory_whose_bak_is_taken_is_kept_under_the_next_free_name(self):
         self.write(self.home / ".config/ctl-link/mine.txt", "mine\n")
         self.write(self.bak(".config/ctl-link"), "taken\n")
+        self.write(self.bak(".config/ctl-link.bak"), "taken too\n")
         result = self.ctl("apply", "alpha")
-        self.assertIn("~/.config/ctl-link.bak already exists, so no second copy is kept; "
-                      "replacing ~/.config/ctl-link (a directory: it is deleted)", result.stderr)
+        self.assertIn("save ~/.config/ctl-link as ~/.config/ctl-link.bak.bak.bak", result.stdout)
         self.assertTrue((self.home / ".config/ctl-link").is_symlink())
         self.assertEqual(self.bak(".config/ctl-link").read_text(), "taken\n")
-        self.assertEqual(self.ledger()["originals"]["~/.config/ctl-link"], "replaced")
+        self.assertEqual(self.bak(".config/ctl-link.bak").read_text(), "taken too\n")
+        self.assertEqual((self.home / ".config/ctl-link.bak.bak.bak/mine.txt").read_text(), "mine\n")
+        self.assertEqual(self.ledger()["originals"]["~/.config/ctl-link"], "~/.config/ctl-link.bak.bak.bak")
 
     def test_a_file_the_tool_wrote_gets_no_backup(self):
         self.ctl("apply", "alpha")
@@ -88,7 +92,7 @@ class BackupTests(BackupCase):
         self.assertEqual(self.app_conf(), "tag=beta\n")
         self.assertFalse(os.path.lexists(self.bak(".config/ctl-app/app.conf")))
 
-    def test_whatever_took_the_place_of_a_file_the_tool_wrote_is_replaced_without_a_backup(self):
+    def test_a_directory_that_took_the_place_of_what_the_tool_wrote_is_kept_and_a_symlink_is_replaced(self):
         self.ctl("apply", "alpha")
         link, app = self.home / ".config/ctl-link", self.home / ".config/ctl-app/app.conf"
         link.unlink()
@@ -96,15 +100,34 @@ class BackupTests(BackupCase):
         app.unlink()
         app.symlink_to("/a/link/where/the/copy/was")
         result = self.ctl("apply", "alpha")
-        self.assertIn("~/.config/ctl-link changed since sway-themectl wrote it; replacing it "
-                      "(a directory: it is deleted)", result.stderr)
+        self.assertIn("a directory has taken the place of ~/.config/ctl-link, which sway-themectl wrote; "
+                      "keeping it as ~/.config/ctl-link.bak", result.stderr)
         self.assertIn("~/.config/ctl-app/app.conf changed since sway-themectl wrote it; replacing it", result.stderr)
         self.assertNotIn("save ", result.stdout)
         self.assertEqual(os.readlink(link), str(self.themes / SET / "alpha/link"))
         self.assertFalse(app.is_symlink())
         self.assertEqual(self.app_conf(), "tag=alpha\n")
-        self.assertFalse(os.path.lexists(self.bak(".config/ctl-link")))
+        self.assertEqual(self.bak(".config/ctl-link").joinpath("inside.txt").read_text(),
+                         "a directory where the link was\n")
         self.assertFalse(os.path.lexists(self.bak(".config/ctl-app/app.conf")))
+        # It is the user's later work, not the original, so the ledger's record does not change
+        # and rollback leaves it where it was put.
+        self.assertEqual(self.ledger()["originals"]["~/.config/ctl-link"], "absent")
+        self.ctl("rollback", "--yes")
+        self.assertEqual(self.bak(".config/ctl-link").joinpath("inside.txt").read_text(),
+                         "a directory where the link was\n")
+        self.assertFalse(os.path.lexists(link))
+
+    def test_a_directory_in_the_tools_place_is_never_deleted_even_when_backup_names_are_taken(self):
+        self.ctl("apply", "alpha")
+        link = self.home / ".config/ctl-link"
+        link.unlink()
+        self.write(link / "inside.txt", "mine\n")
+        self.write(self.bak(".config/ctl-link"), "taken\n")
+        self.ctl("apply", "alpha")
+        self.assertTrue(link.is_symlink())
+        self.assertEqual(self.bak(".config/ctl-link").read_text(), "taken\n")
+        self.assertEqual((self.home / ".config/ctl-link.bak.bak/inside.txt").read_text(), "mine\n")
 
     def test_a_file_saved_over_a_link_the_tool_made_is_replaced_without_a_backup(self):
         self.ctl("apply", "alpha")
@@ -131,13 +154,13 @@ class BackupTests(BackupCase):
         self.ctl("apply", "alpha")
         self.assertEqual(self.bak(".config/ctl-link").joinpath("mine.txt").read_text(),
                          "changed while no theme linked it\n")
-        self.assertEqual(self.ledger()["originals"]["~/.config/ctl-link"], "bak")
+        self.assertEqual(self.ledger()["originals"]["~/.config/ctl-link"], "~/.config/ctl-link.bak")
 
     def test_the_ledger_records_each_original_once_and_never_updates_it(self):
         self.ctl("apply", "alpha")
         first = self.ledger()["originals"]
         self.assertEqual(first, {"~/.config/ctl-app/app.conf": "absent", "~/.config/ctl-link": "absent",
-                                 "~/.config/gtk-3.0/settings.ini": "bak"})
+                                 "~/.config/gtk-3.0/settings.ini": "~/.config/gtk-3.0/settings.ini.bak"})
         self.ctl("apply", "beta")
         self.ctl("apply", "alpha")
         self.assertEqual(self.ledger()["originals"], first)
@@ -193,17 +216,15 @@ class RollbackTests(BackupCase):
         self.ctl("rollback", "--yes")
         self.assertEqual(self.home_state(), self.before)
 
-    def test_rollback_leaves_alone_a_bak_that_was_already_there(self):
+    def test_rollback_restores_the_original_and_leaves_alone_a_bak_that_was_already_there(self):
         self.write(self.home / ".config/gtk-3.0/settings.ini.bak", "older\n")
         self.before = self.home_state()
         self.ctl("apply", "alpha")
         result = self.ctl("rollback", "--yes")
-        self.assertIn("the original ~/.config/gtk-3.0/settings.ini was not kept, because "
-                      "~/.config/gtk-3.0/settings.ini.bak was there already", result.stdout)
-        self.assertNotIn("put back ~/.config/gtk-3.0/settings.ini", result.stdout)
-        # Only the original that no copy was kept of is gone; the older .bak is where it was.
-        expected = {rel: entry for rel, entry in self.before.items() if rel != ".config/gtk-3.0/settings.ini"}
-        self.assertEqual(self.home_state(), expected)
+        self.assertIn("put back ~/.config/gtk-3.0/settings.ini from ~/.config/gtk-3.0/settings.ini.bak.bak",
+                      result.stdout)
+        # The original is back, and the older .bak is where it was, untouched.
+        self.assertEqual(self.home_state(), self.before)
 
     def test_rollback_refuses_while_another_run_holds_the_lock(self):
         self.ctl("apply", "alpha")
@@ -284,7 +305,7 @@ class RollbackTests(BackupCase):
         ledger = self.ledger()
         self.assertEqual(sorted(ledger["links"]), ["~/.config/ctl-link"])
         self.assertEqual(sorted(ledger["copies"]), ["~/.config/ctl-app/app.conf", "~/.config/gtk-3.0/settings.ini"])
-        self.assertEqual(ledger["originals"]["~/.config/ctl-link"], "bak")
+        self.assertEqual(ledger["originals"]["~/.config/ctl-link"], "~/.config/ctl-link.bak")
         self.assertEqual(ledger["gsettings"], {INTERFACE: {"gtk-theme": "'Adwaita'"}})
         result = self.ctl("apply", "alpha")
         self.assertNotIn("save ", result.stdout)
