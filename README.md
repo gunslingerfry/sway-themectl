@@ -102,6 +102,8 @@ include ~/.config/themes/active/sway/theme.conf
 exec sway-themectl start
 ```
 
+If you have no `~/.config/sway/config` yet, sway is running from `/etc/sway/config`. Copy that file to `~/.config/sway/config` first and add the lines to the copy: a file with only these lines in it would leave you no key bindings.
+
 Write the paths with `~` or `$HOME`. Before a switch, the tool copies `~/.config/sway` into a temporary home directory whose `active` already points at the new theme, and runs `sway -C` there. A path written out in full would make that check read the old theme. When a theme has a `[sway]` table and no file under `~/.config/sway` mentions `themes/active/`, `apply` warns that sway will not follow the theme.
 
 The `exec sway-themectl start` line starts the active theme's programs each time sway starts. Nothing else starts them at login.
