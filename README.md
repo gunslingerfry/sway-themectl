@@ -10,7 +10,7 @@ sway-themectl does these things:
 
 - It builds each theme's generated files from templates and a JSON file of design tokens, such as colours, fonts, and sizes.
 - It points `~/.config/themes/active` at the theme you choose, so any configuration file that includes a path under it follows the theme.
-- It links or copies files from the theme into place. Before it replaces a file or directory of yours, it renames it to `<name>.bak`. It never deletes one.
+- It links or copies files from the theme into place. Before it replaces a file or directory that it did not put there, it renames it to `<name>.bak`. It never deletes one. A file it copied in earlier is its own to replace, even if you have edited it since, and it says so when it does: change the theme or your overlay, not the copy.
 - It starts and stops the programs a theme runs, such as a bar or a notification daemon.
 - It changes GTK settings with `gsettings`.
 - It checks the new sway configuration with `sway -C` before the switch, and switches back if a later step fails.
@@ -32,7 +32,7 @@ It does not do these things:
 
 These are optional:
 
-- `gsettings`, from GLib, for themes that change GTK settings. Without it, `apply` skips the gsettings step and says so.
+- `gsettings`, from GLib, for themes that change GTK settings. Without it, `apply` skips the gsettings step and says so. A theme can still declare it required, as the starter example's `dawn` does, and then `apply` stops without it.
 - `rofi`, or another menu program, for `pick`.
 - SDDM, for themes that set the login screen.
 
@@ -119,7 +119,7 @@ For a program that cannot include a file, the theme puts the file in place with 
 
 ## A worked example
 
-`examples/starter` is a theme set with two themes. `dawn` is a light theme. `dusk` extends `dawn` and changes only the colours.
+`examples/starter` is a theme set with two themes. `dawn` is a light theme. `dusk` extends `dawn` and changes the colours, and with them the GTK colour scheme.
 
 ```
 examples/starter/
@@ -220,7 +220,7 @@ sway-themectl --version
 - `--version` prints the tool's name and version, such as `sway-themectl 0.1.0`.
 - `pick` shows the themes in a menu and applies the one you choose. The menu is `rofi -dmenu -p Theme`, unless `SWAY_THEMECTL_MENU` names another command. The menu command reads the theme names on its standard input and prints the choice. You can bind it to a key, for example `bindsym $mod+Shift+t exec sway-themectl pick`.
 
-The exit status is 0 on success, 1 on an error, 2 on a usage error, and 130 when you interrupt it. An error is printed as one line that starts with `sway-themectl: error:`.
+The exit status is 0 on success, 1 on an error, 2 on a usage error, and 130 when you interrupt it. An error's first line starts with `sway-themectl: error:`. A failed `apply` prints what it undid after that line, and a sway configuration that `sway -C` rejects prints sway's own messages.
 
 `apply`, `pick`, and `rollback` take the lock in the state directory. A second run that starts while one is still going stops with an error, so a double-tapped key binding does no harm. Dry runs do not take the lock.
 
@@ -298,7 +298,7 @@ Every file under `<set>/templates/` whose name ends in `.tmpl` is a template. A 
 Besides the tokens, every template gets these four:
 
 - `$theme_name`: the theme's name.
-- `$source_tokens`: the theme's `tokens.json`.
+- `$source_tokens`: the theme's `tokens.json`, or the nearest parent's when the theme has none of its own.
 - `$source_overlay`: the overlay `tokens.json` that applies to every theme.
 - `$source_template`: the template being rendered.
 
@@ -422,6 +422,7 @@ The first command appears only when the theme ships the directory, and `/usr/sha
 
 ## Environment
 
+- `HOME` is where everything lives: the tool finds `~/.config/themes`, `~/.config/sway-themectl`, and `~/.local/state/sway-themectl` under it, and ignores `XDG_CONFIG_HOME` and `XDG_STATE_HOME`.
 - `SWAY_THEMECTL_MENU` is the menu command for `pick`, split like a shell command line. The default is `rofi -dmenu -p Theme`.
 - `SWAY_THEMECTL_SYSTEM_ROOT` is the directory the tool treats as `/` when it reads `/etc/sddm.conf`, `/etc/sddm.conf.d/`, and `/usr/share/sddm/themes/`. The default is `/`. The tests use it.
 - `SWAYSOCK` is set by sway. Without it, `apply` does not reload sway.

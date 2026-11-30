@@ -1855,10 +1855,13 @@ def render_templates(ctx: Context, theme: Theme, write: bool = True) -> list[Pat
     """Render the set's templates/**/*.tmpl with the theme's tokens into <theme>/generated/.
 
     Besides the tokens, every template gets theme_name and three notice paths naming what to edit:
-    source_tokens, source_overlay, and source_template. write=False only validates.
+    source_tokens, source_overlay, and source_template. source_tokens is the theme's own tokens.json,
+    or the nearest parent's when the theme has none, so it always names a file that exists.
+    write=False only validates.
     """
     tokens = flatten_tokens(merged_tokens(ctx, theme))
-    tokens.update(theme_name=theme.name, source_tokens=ctx.tilde(theme.dir / TOKENS),
+    own = next(directory / TOKENS for directory in theme.lineage if (directory / TOKENS).is_file())
+    tokens.update(theme_name=theme.name, source_tokens=ctx.tilde(own),
                   source_overlay=ctx.tilde(ctx.overlay_tokens))
     templates = theme.templates_dir
     rendered: dict[Path, str] = {}

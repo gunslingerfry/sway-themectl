@@ -270,6 +270,12 @@ class NoticeTokenTests(ToolCase):
         self.assertEqual(first, "# from ~/.config/themes/demo/templates/colors.conf.tmpl; "
                                 "edit ~/.config/themes/demo/alpha/tokens.json or ~/.config/sway-themectl/tokens.json")
 
+    def test_a_theme_with_no_tokens_of_its_own_is_pointed_at_its_parents(self):
+        self.make_child(tokens=False)
+        self.ctl("build", "child")
+        first = (self.themes / SET / "child/generated/colors.conf").read_text().splitlines()[0]
+        self.assertIn("edit ~/.config/themes/demo/alpha/tokens.json or", first)
+
     def test_theme_json_gets_no_notice_tokens(self):
         self.ctl("build", "alpha")
         built = json.loads((self.themes / SET / "alpha/generated/theme.json").read_text())
