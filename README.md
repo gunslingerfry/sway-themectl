@@ -106,7 +106,7 @@ If you have no `~/.config/sway/config` yet, sway is running from `/etc/sway/conf
 
 Write the paths with `~` or `$HOME`. Before a switch, the tool copies `~/.config/sway` into a temporary home directory whose `active` already points at the new theme, and runs `sway -C` there. A path written out in full would make that check read the old theme. When a theme has a `[sway]` table and no file under `~/.config/sway` mentions `themes/active/`, `apply` warns that sway will not follow the theme.
 
-The `exec sway-themectl start` line starts the active theme's programs each time sway starts. Nothing else starts them at login.
+The `exec sway-themectl start` line starts the active theme's programs each time sway starts. Nothing else starts them at login. sway runs the line with the `PATH` your session began with, which may lack `~/.local/bin` even when your shell has it. If nothing starts at login, write the full path: `exec ~/.local/bin/sway-themectl start`.
 
 ### Other programs
 
@@ -213,7 +213,7 @@ sway-themectl --version
 - `apply <theme>` switches to the theme. See "What apply does".
   - `--only STEPS` runs only the named steps, given as a comma list of `link`, `copy`, `sway`, `processes`, `gsettings`, and `system`. It is meant for repairs. For example, `--only copy` puts the copies in place and leaves `active` alone.
   - `--system` also prints the root commands for the login screen.
-  - `--dry-run` prints what would happen and writes nothing. The `sway -C` check reads the theme's `generated/` as it is now, so for a theme you have never built, run `build` first.
+  - `--dry-run` prints what would happen and writes nothing. The `sway -C` check reads the theme's `generated/` as it is now, so for a theme you have never built, run `build` first. A dry run that sway rejects for that reason says so.
   - `--no-reload` skips `swaymsg reload`.
 - `start` starts the active theme's processes that are not running. `stop` stops the ones that are. You can run either one again safely.
 - `rollback` takes the tool off. See "Rollback".

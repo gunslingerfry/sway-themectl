@@ -135,6 +135,17 @@ class DryRunTests(ToolCase):
         self.assertIn("copy generated/colors.conf -> ~/.config/ctl-app/colors.conf", result.stdout)
         self.assertFalse((self.themes / SET / "alpha/generated").exists())
 
+    def test_a_dry_run_that_sway_rejects_for_a_never_built_theme_says_to_build_first(self):
+        result = self.ctl("apply", "alpha", "--dry-run", expect=1, STUB_EXIT_SWAY="1")
+        self.assertIn("sway rejected", result.stderr)
+        self.assertIn("Run this first: sway-themectl build demo/alpha", result.stderr)
+
+    def test_a_dry_run_that_sway_rejects_for_a_built_theme_gives_no_such_advice(self):
+        self.ctl("build", "alpha")
+        result = self.ctl("apply", "alpha", "--dry-run", expect=1, STUB_EXIT_SWAY="1")
+        self.assertIn("sway rejected", result.stderr)
+        self.assertNotIn("Run this first", result.stderr)
+
 
 class RecoveryTests(ToolCase):
     def test_a_copy_that_cannot_be_made_fails_preflight_before_any_change(self):
@@ -154,6 +165,7 @@ class RecoveryTests(ToolCase):
         before = self.config_state()
         result = self.ctl("apply", "alpha", expect=1, STUB_EXIT_SWAY="1")
         self.assertIn("sway rejected", result.stderr)
+        self.assertNotIn("Run this first", result.stderr)
         self.assertEqual(self.active(), "demo/beta")
         self.assertEqual(self.config_state(), before)
         self.assertEqual(self.pids("a"), set())
