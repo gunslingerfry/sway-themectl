@@ -18,6 +18,9 @@ class NameTests(ToolCase):
         for command in COMMANDS:
             self.assertIn(command, out)
 
+    def test_version_prints_the_name_and_a_three_part_number(self):
+        self.assertRegex(self.ctl("--version").stdout, r"^sway-themectl \d+\.\d+\.\d+\n$")
+
     def test_errors_are_prefixed_with_the_tool_name(self):
         self.assertTrue(self.ctl("apply", "nope", expect=1).stderr.startswith("sway-themectl: error: "))
 
