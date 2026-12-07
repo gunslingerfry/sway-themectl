@@ -2,8 +2,6 @@
 
 Every command, its options, and its exit status.
 
-## Commands
-
 ```
 sway-themectl list
 sway-themectl current

@@ -6,18 +6,20 @@ It is one Python script that needs nothing outside the standard library. It back
 
 ## Quick start
 
+From a clone of this repository:
+
 ```sh
 install -Dm755 bin/sway-themectl ~/.local/bin/sway-themectl
+mkdir -p ~/.config/themes && cp -r examples/starter ~/.config/themes/   # a small example set
 
-sway-themectl list                 # themes live in ~/.config/themes/<set>/<theme>
-sway-themectl check <theme>        # what the theme needs, and what this machine has
-sway-themectl packages <theme>     # the packages that provide what is missing
-sway-themectl include <theme>      # hook it into sway from a file of the tool's own
-sway-themectl apply <theme>        # switch to it
+sway-themectl list                 # starter/dawn and starter/dusk
+sway-themectl check dawn           # what the theme needs, and what this machine has
+sway-themectl include dawn         # hook it into sway from a file of the tool's own
+sway-themectl apply dawn           # switch to it
 sway-themectl rollback             # take everything off again
 ```
 
-It needs Linux, Python 3.11 or newer, and sway. It does not come with themes: `examples/starter` is a small set to learn from, and [lcars](https://gitlab.com/slop-machine/sway-themectl/lcars) is a full one.
+It needs Linux, Python 3.11 or newer, and sway. It comes with no themes but that example set; [lcars](https://gitlab.com/slop-machine/sway-themectl/lcars) is a full one. For a set that names its packages, `sway-themectl packages <theme>` prints what to install.
 
 ## Documentation
 
@@ -30,6 +32,10 @@ It needs Linux, Python 3.11 or newer, and sway. It does not come with themes: `e
 ## Where it lives
 
 The home of this project is <https://gitlab.com/slop-machine/sway-themectl/sway-themectl>. A copy anywhere else, such as on GitHub, is a mirror: please open issues and merge requests on GitLab.
+
+## Contributing
+
+Merge requests are welcome on GitLab. If you have made a theme set and want a link to it here, create an issue.
 
 ## License
 

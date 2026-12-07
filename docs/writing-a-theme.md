@@ -2,9 +2,7 @@
 
 The manifest, tokens and templates, build hooks, inheritance, the overlay, and requirements.
 
-## Writing a theme
-
-### The manifest
+## The manifest
 
 `theme.toml` is a TOML file. An unknown key is an error, so a typo is caught.
 
@@ -73,7 +71,7 @@ post = [["rsvg-convert", "-o", "generated/wallpaper.png", "generated/wallpaper.s
 
 Every command a theme runs gets `THEME_DIR` in its environment. For process commands, it is the directory that `active` points at for this theme. For build hooks and requirement tests, it is the theme's own directory.
 
-### Tokens and templates
+## Tokens and templates
 
 `tokens.json` holds a JSON object of design tokens. Templates see the tokens flattened, with `_` between the levels, so `{"color": {"accent": "#c4562a"}}` is `$color_accent`. A character that cannot be part of a name becomes `_`. A value that is not a string, such as a number, `true`, or a list, is written as JSON text.
 
@@ -100,11 +98,11 @@ Each build also writes `generated/theme.json`. It holds the merged tokens, plus 
 
 `apply` builds the theme first whenever the theme, or a theme it extends, has a `tokens.json`. The output depends only on the inputs, so a rebuild changes nothing when nothing changed. If the build fails, the apply stops before anything outside `generated/` changes. With `--dry-run`, the templates are rendered in memory only, and the hooks do not run.
 
-### Build hooks
+## Build hooks
 
 `[build] post` is a list of commands that run in order after the templates are rendered. Each one runs in the theme's directory, with `THEME_DIR` set to it, so it can use relative paths such as `generated/`. Use hooks for what a template cannot do, such as turning an SVG into a PNG. A command that exits with a non-zero status, or cannot be found, is a build error, and the later hooks do not run.
 
-### Inheritance and the overlay
+## Inheritance and the overlay
 
 `extends = "<theme>"` names a theme in the same set. The child uses the parent's files wherever it has none of its own. A child can have children of its own.
 
@@ -127,7 +125,7 @@ A theme that extends another, or has an overlay directory, is read through a mer
 
 A view is made only of directories and of symlinks into the layers. Anything else in it was put there by someone else. For example, a program saved a file through a link into a merged directory, or an editor saved a file by renaming a new one over it, as `sed -i` does. Before `apply`, `build`, or `rollback` rebuilds or removes a view, it moves each such file into the overlay of the view's theme, at the same place: `~/.config/sway-themectl/<theme>/...`. So the file is kept, and it still shows up where it was. If the overlay already has something at that place, `apply` and `build` stop before they change anything and name both, so you can choose. `rollback` leaves the views in place in that case.
 
-### Requirements
+## Requirements
 
 `[[requires]]` lists what a theme cannot work without. `[[optional]]` lists programs it uses when they are there. Each entry has these keys:
 

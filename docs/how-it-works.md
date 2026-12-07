@@ -16,7 +16,7 @@ sway-themectl does these things:
 
 It does not do these things:
 
-- It does not edit your sway configuration. You add two include lines once, by hand, or `sway-themectl include` writes them to a file of its own that your configuration already takes in.
+- It does not edit your sway configuration. You add two include lines and a start line once, by hand, or `sway-themectl include` writes the three to a file of its own that your configuration already takes in. See [Hooking a theme into your configuration](getting-started.md#hooking-a-theme-into-your-configuration).
 - It does not install packages. A theme lists the programs it needs, and the tool tells you which are missing and, where the theme says, which packages provide them.
 - It never runs anything as root. For the login screen it prints the commands, and you run them.
 - It does not come with themes. `examples/starter` is a small example set to learn from.
