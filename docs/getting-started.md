@@ -108,7 +108,7 @@ required  gsettings  found    switches GTK applications between light and dark
 optional  mako       missing  skips link ~/.config/mako/config, process mako; notification popups; install mako to get themed notifications
 ```
 
-A theme can also name the package that provides each requirement, per repository, and `packages` prints the ones this machine misses, one to a line, ready for your package manager:
+A theme can also name the package that provides each requirement, per package repository, and `packages` prints the ones this machine misses, one to a line, ready for your package manager:
 
 ```sh
 sudo pacman -S --needed $(sway-themectl packages dawn arch)

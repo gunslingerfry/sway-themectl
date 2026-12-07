@@ -19,7 +19,7 @@ note = "the compositor"
 [[optional]]                     # a program the theme uses when it is there
 name = "mako"
 hint = "install mako"
-packages = { arch = "mako" }     # what provides it, per repository
+packages = { arch = "mako" }     # what provides it, per package repository
 
 [[aside]]                        # something that must be out of the way while the theme is on
 path = "~/.config/mako/config.old"
@@ -134,7 +134,7 @@ A view is made only of directories and of symlinks into the layers. Anything els
 - `test` is a command that exits 0 when the thing is present. It is for things a `PATH` lookup cannot decide, such as a font or a GTK theme. It runs in the theme's directory, and may take up to 10 seconds. With a `test` and no `command`, only the test decides. With both, both must pass.
 - `note` says what it is for.
 - `hint` says what to do when it is missing, such as the package to install.
-- `packages` is a table from a repository's name to the package that provides the requirement there, or a list of packages when it takes several: `packages = { arch = ["kvantum", "kvantum-qt5"], debian = "qt-style-kvantum" }`. The names of the repositories are the theme author's to choose; the name of a distribution as its `/etc/os-release` gives it (`arch`, `debian`, `ubuntu`, `fedora`) lets `packages` find it unasked. Leave a repository out where it does not carry the thing. The `packages` command prints from this table.
+- `packages` is a table from a package repository's name to the package that provides the requirement there, or a list of packages when it takes several: `packages = { arch = ["kvantum", "kvantum-qt5"], debian = "qt-style-kvantum" }`. The names of the repositories are the theme author's to choose; the name of a distribution as its `/etc/os-release` gives it (`arch`, `debian`, `ubuntu`, `fedora`) lets `packages` find it unasked. Leave a repository out where it does not carry the thing. The `packages` command prints from this table.
 
 A `[[link]]`, `[[copy]]`, or `[[process]]` entry with `needs = "<name>"` is used only when that requirement is present. Otherwise, the apply skips it and says so in one line. A name that the theme does not declare is looked up as a command on `PATH`.
 
