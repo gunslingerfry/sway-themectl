@@ -7,7 +7,7 @@ import shlex
 import shutil
 import unittest
 
-from fixture import EXAMPLES, README, SET, ToolCase, tree_state
+from fixture import DOCS, EXAMPLES, SET, ToolCase, tree_state
 
 
 class NewTests(ToolCase):
@@ -162,9 +162,10 @@ class ExampleSetTests(ToolCase):
             "include ~/.config/themes/active/sway/vars.conf\ninclude ~/.config/themes/active/sway/theme.conf\n")
 
     def readme_block(self, first_words):
-        """The lines of the README's fenced block that starts with `first_words`."""
-        found = re.search(r"^```[a-z]*\n(" + re.escape(first_words) + r".*?)\n```$", README.read_text(), re.M | re.S)
-        self.assertIsNotNone(found, f"no block in README.md starts with {first_words!r}")
+        """The lines of the documentation's fenced block that starts with `first_words`."""
+        text = "\n".join(page.read_text() for page in DOCS)
+        found = re.search(r"^```[a-z]*\n(" + re.escape(first_words) + r".*?)\n```$", text, re.M | re.S)
+        self.assertIsNotNone(found, f"no block in README.md or docs/ starts with {first_words!r}")
         return found.group(1).splitlines()
 
     def test_check_prints_what_the_readme_shows(self):

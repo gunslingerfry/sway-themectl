@@ -21,6 +21,7 @@ REPO = Path(__file__).resolve().parents[1]
 TOOL = REPO / "bin" / "sway-themectl"
 EXAMPLES = REPO / "examples"
 README = REPO / "README.md"
+DOCS = (README, *sorted((REPO / "docs").glob("*.md")))   # the front page, and the pages it leads to
 DUMMIES = ("a", "b", "s")
 BASIC_TOOLS = ("sh", "cat", "env", "mkdir", "readlink", "sleep", "touch", "true", "false", "pgrep", "pkill")
 SET = "demo"
