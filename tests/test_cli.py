@@ -8,7 +8,60 @@ from pathlib import Path
 
 from fixture import TOOL, ToolCase
 
-COMMANDS = ("list", "current", "status", "check", "apply", "start", "stop", "rollback", "new", "build", "pick")
+COMMANDS = ("list", "current", "status", "check", "packages", "include", "apply", "start", "stop", "rollback", "new",
+            "build", "pick")
+
+
+class FirstRunTests(ToolCase):
+    """A machine with no ~/.config/themes yet."""
+
+    def setUp(self):
+        super().setUp()
+        self.fresh = self.root / "fresh-home"
+        self.fresh.mkdir()
+
+    def made(self):
+        return (self.fresh / ".config/themes").is_dir()
+
+    def test_the_first_command_makes_the_themes_directory_and_says_so(self):
+        for args, status in ((("list",), 0), (("check", "lcars"), 1), (("current",), 0), (("apply", "lcars"), 1),
+                             (("packages", "lcars"), 1)):
+            with self.subTest(args=args):
+                result = self.ctl(*args, expect=status, HOME=str(self.fresh))
+                self.assertIn("made ~/.config/themes/; put a theme set in it", result.stderr)
+                self.assertTrue(self.made())
+                self.assertEqual(os.listdir(self.fresh / ".config/themes"), [])
+                (self.fresh / ".config/themes").rmdir()
+        self.ctl("list", HOME=str(self.fresh))
+        again = self.ctl("list", HOME=str(self.fresh))
+        self.assertNotIn("made", again.stderr)
+        self.assertIn("no themes in ~/.config/themes/ yet", again.stderr)
+        self.assertEqual(again.stdout, "")
+
+    def test_a_dry_run_and_a_look_at_the_help_make_nothing(self):
+        for args, status in ((("apply", "lcars", "--dry-run"), 1), (("rollback", "--dry-run"), 0),
+                             (("include", "lcars", "--dry-run"), 1), (("--version",), 0), (("--help",), 0)):
+            with self.subTest(args=args):
+                self.ctl(*args, expect=status, HOME=str(self.fresh))
+                self.assertEqual(list(self.fresh.iterdir()), [])
+
+    def test_a_home_that_cannot_take_the_directory_does_not_fail_the_command(self):
+        config = self.fresh / ".config"
+        config.mkdir(mode=0o555)
+        self.addCleanup(config.chmod, 0o755)
+        result = self.ctl("current", HOME=str(self.fresh))
+        self.assertEqual((result.stdout, result.stderr), ("none\n", ""))
+        self.assertFalse(self.made())
+        (self.fresh / "elsewhere").mkdir()
+        os.symlink(self.fresh / "nowhere", self.fresh / "elsewhere/themes")      # a link that points at nothing
+        self.assertEqual(self.ctl("current", HOME=str(self.fresh)).stdout, "none\n")
+
+    def test_a_themes_directory_that_is_there_is_left_as_it_is(self):
+        before = self.whole_state()
+        result = self.ctl("list")
+        self.assertNotIn("made", result.stderr)
+        self.ctl("check", "alpha")
+        self.assertEqual(self.whole_state(), before)
 
 
 class NameTests(ToolCase):

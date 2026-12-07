@@ -39,7 +39,7 @@ except ModuleNotFoundError:  # Python older than 3.11
     sys.exit("sway-themectl: needs Python 3.11 or newer")
 
 PROG = "sway-themectl"
-VERSION = "0.2.0"
+VERSION = "0.2.1"
 SCHEMA = 1
 STEPS = ("link", "copy", "sway", "processes", "gsettings", "system")
 SDDM_DROPIN = f"/etc/sddm.conf.d/zz-{PROG}.conf"
@@ -115,6 +115,12 @@ class Context:
     @property
     def journal_path(self) -> Path:
         return self.state_dir / "journal.log"
+
+    @property
+    def current_path(self) -> Path:
+        """A plain file with the active theme's name, written again at each switch: for a program
+        that watches files for changes and does not see `active` point somewhere new."""
+        return self.state_dir / "current"
 
     def system_path(self, path: str) -> Path:
         """An absolute system path (such as /etc/sddm.conf) under the system root."""
@@ -582,6 +588,17 @@ def list_sets(ctx: Context) -> list[str]:
         return []
     return sorted(entry.name for entry in ctx.themes_dir.iterdir()
                   if entry.name != ACTIVE and NAME_RE.fullmatch(entry.name) and entry.is_dir())
+
+
+def make_themes_dir(ctx: Context) -> None:
+    """On a machine with no ~/.config/themes yet, make it and say what belongs there."""
+    if os.path.lexists(ctx.themes_dir):
+        return
+    try:
+        ctx.themes_dir.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        return      # a courtesy only: a home that cannot take it must not fail the command
+    print(f"{PROG}: made {ctx.tilde(ctx.themes_dir)}/; put a theme set in it, one directory to a set", file=sys.stderr)
 
 
 def list_themes(ctx: Context) -> list[str]:
@@ -1557,6 +1574,7 @@ class ApplyRun:
             atomic_symlink(self._active_target(self.theme), self.ctx.active_link)
             self.flipped = True
             self.log.info("flip", f"active -> {self.theme.qualified}", to=self.theme.qualified)
+            write_atomic(self.ctx.current_path, self.theme.qualified + "\n")
         reload_sway(self.log, self.options.reload, self.dry)
 
     def step_processes(self) -> None:
@@ -1717,8 +1735,10 @@ class ApplyRun:
         try:
             if self.old_target is not None:
                 atomic_symlink(self.old_target, self.ctx.active_link)
+                write_atomic(self.ctx.current_path, f"{self.old_name}\n")
             else:
                 self.ctx.active_link.unlink()
+                self.ctx.current_path.unlink(missing_ok=True)
             self.log.event("flip.back", to=self.old_name or "none")
             reload_sway(self.log, self.options.reload)
             if self.processes_touched and self.old is not None:
@@ -1838,6 +1858,8 @@ class Rollback:
         active, views = self.ctx.active_link, self.ctx.views_dir
         if active.is_symlink():
             self._remove(active, f"remove {self.ctx.tilde(active)}", active.unlink)
+        if not self.dry:
+            self.ctx.current_path.unlink(missing_ok=True)
         if not views.is_dir():
             return
         stuck = []
@@ -1886,8 +1908,11 @@ def cmd_rollback(ctx: Context, args: argparse.Namespace) -> int:
 
 def cmd_list(ctx: Context, args: argparse.Namespace) -> int:
     active = current_name(ctx)
-    for name in list_themes(ctx):
+    names = list_themes(ctx)
+    for name in names:
         print(f"{'*' if name == active else ' '} {name}")
+    if not names:
+        print(f"{PROG}: no themes in {ctx.tilde(ctx.themes_dir)}/ yet", file=sys.stderr)
     return 0
 
 
@@ -2291,7 +2316,10 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
-        return args.handler(Context.from_environment(), args) or 0
+        ctx = Context.from_environment()
+        if not getattr(args, "dry_run", False):     # a dry run writes nothing at all
+            make_themes_dir(ctx)
+        return args.handler(ctx, args) or 0
     except ToolError as err:
         print(f"{PROG}: error: {err}", file=sys.stderr)
         return 1

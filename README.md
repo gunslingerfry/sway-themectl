@@ -67,6 +67,7 @@ The script's first line is `#!/usr/bin/env -S python3 -I`, so it runs the first 
 ~/.local/state/sway-themectl/      the tool's own state
     ledger.json                    what the tool wrote, and what was there before
     journal.log                    one line per action, with a UTC time stamp
+    current                        the active theme's name, written again at each switch
     lock                           keeps two runs from overlapping
     view/<set>/<theme>/            merged views (see "Inheritance and the overlay")
     process-logs/<name>.log        the output of each theme process
@@ -126,6 +127,8 @@ printf '%s\n' "$THEME_ACCENT"
 ```
 
 For a program that cannot include a file, the theme puts the file in place with a `[[link]]` or a `[[copy]]` entry. Use a link when the program never writes its own configuration. Use a copy when it does, as GTK does with `settings.ini`. A program that writes through a link would change the theme itself.
+
+Some programs load such a file once and then watch it for changes, and miss a switch: the switch points `active` somewhere new, and the file they watch has not changed. For those the tool keeps `~/.local/state/sway-themectl/current`, a plain file that holds the active theme's name and is written again at every switch. Have the program watch that file as well. WezTerm is one such program: `wezterm.add_to_config_reload_watch_list(wezterm.home_dir .. '/.local/state/sway-themectl/current')` makes its open windows follow a switch. The file has to exist when the program starts to watch it, which it does after the first `apply`.
 
 ## A worked example
 
@@ -224,10 +227,12 @@ sway-themectl --version
 
 `<theme>` is a bare theme name or `<set>/<theme>`.
 
+On a machine with no `~/.config/themes` yet, the first command you run makes that empty directory and says so, so that there is a place to put your first theme set. A dry run does not.
+
 - `list` prints every theme as `<set>/<theme>`. A `*` marks the active one.
 - `current` prints the active theme as `<set>/<theme>`, or `none`.
 - `status` shows the active theme and its parent, whether each of its processes is running, its requirements as `check` prints them, the entries the last apply skipped, the copied files that are missing or changed since the tool wrote them ("ledger drift"), and whether the login screen step is pending.
-- `check <theme>` prints one line per requirement: its kind, its name, `found` or `missing`, and what follows from that. It changes nothing. It exits with status 1 when a hard requirement is missing.
+- `check <theme>` prints one line per requirement: its kind, its name, `found` or `missing`, and what follows from that. It changes nothing of yours. It exits with status 1 when a hard requirement is missing.
 - `packages <theme>` prints the packages that provide what the theme misses on this machine, one to a line and nothing else, so the output can go straight to a package manager. Each `<repository>` is a name the theme's manifest uses; several are tried in order, and the first that has a requirement's package wins, as in `packages <theme> arch aur`. With none named, the tool takes the `ID` of `/etc/os-release` and then the words of its `ID_LIKE`. A missing requirement with no package in those repositories gets a line on standard error that names the repositories that do have it. `--all` lists the packages for every requirement, present or not.
 - `include [<theme>]` writes `~/.config/sway/config.d/sway-themectl.conf`, which includes the theme's `[sway]` files through `active` and starts the theme's programs with sway. The default theme is the active one. It reads your sway configuration and never writes to it. See "Hooking a theme into your configuration".
   - `--remove` takes the file off again, if it is still as the tool wrote it.
@@ -242,7 +247,7 @@ sway-themectl --version
 - `rollback` takes the tool off. See "Rollback".
 - `new <theme>` creates a small skeleton theme. Name it as `<set>/<theme>` unless there is only one set. With `--from <theme>`, it copies an existing theme's own directory instead, and renames it. With `--from` and a bare name, the new theme goes into the same set as the one it copies.
 - `build <theme>` renders the set's templates with the theme's tokens into `<theme>/generated/`, and runs the build hooks. `apply` builds by itself, so you need this only to look at the result first.
-- `--version` prints the tool's name and version, such as `sway-themectl 0.2.0`.
+- `--version` prints the tool's name and version, such as `sway-themectl 0.2.1`.
 - `pick` shows the themes in a menu and applies the one you choose. The menu is `rofi -dmenu -p Theme`, unless `SWAY_THEMECTL_MENU` names another command. The menu command reads the theme names on its standard input and prints the choice. You can bind it to a key, for example `bindsym $mod+Shift+t exec sway-themectl pick`.
 
 The exit status is 0 on success, 1 on an error, 2 on a usage error, and 130 when you interrupt it. An error's first line starts with `sway-themectl: error:`. A failed `apply` prints what it undid after that line, and a sway configuration that `sway -C` rejects prints sway's own messages.

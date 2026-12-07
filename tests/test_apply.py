@@ -11,6 +11,29 @@ from fixture import INTERFACE, SET, ToolCase, tree_state
 
 
 class ApplyTests(ToolCase):
+    def test_a_plain_file_names_the_active_theme_and_is_written_again_at_each_switch(self):
+        current = self.state / "current"
+        self.ctl("apply", "alpha", "--dry-run")
+        self.assertFalse(current.exists())
+        self.ctl("apply", "alpha")
+        self.assertEqual(current.read_text(), "demo/alpha\n")
+        first = current.stat().st_ino
+        self.ctl("apply", "alpha")                                     # the same theme: written again all the same
+        self.assertNotEqual(current.stat().st_ino, first)
+        self.ctl("apply", "beta")
+        self.assertEqual(current.read_text(), "demo/beta\n")
+        self.assertEqual(self.ctl("current").stdout, "demo/beta\n")
+        self.ctl("apply", "alpha", "--only", "copy")                   # active stays, and so does the file
+        self.assertEqual(current.read_text(), "demo/beta\n")
+        self.ctl("rollback", "--yes")
+        self.assertFalse(current.exists())
+
+    def test_a_failed_apply_puts_the_old_name_back_in_the_plain_file(self):
+        self.ctl("apply", "alpha")
+        self.ctl("apply", "beta", expect=1, STUB_EXIT_GSETTINGS="1")
+        self.assertEqual(self.active(), "demo/alpha")
+        self.assertEqual((self.state / "current").read_text(), "demo/alpha\n")
+
     def test_round_trip_restores_every_managed_file(self):
         self.ctl("apply", "alpha")
         after_first_alpha = self.config_state()
