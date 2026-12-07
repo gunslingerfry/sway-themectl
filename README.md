@@ -18,8 +18,8 @@ sway-themectl does these things:
 
 It does not do these things:
 
-- It does not edit your sway configuration. You add two include lines once, by hand.
-- It does not install packages. A theme lists the programs it needs, and the tool tells you which are missing.
+- It does not edit your sway configuration. You add two include lines once, by hand, or `sway-themectl include` writes them to a file of its own that your configuration already takes in.
+- It does not install packages. A theme lists the programs it needs, and the tool tells you which are missing and, where the theme says, which packages provide them.
 - It never runs anything as root. For the login screen it prints the commands, and you run them.
 - It does not come with themes. `examples/starter` is a small example set to learn from.
 
@@ -106,6 +106,14 @@ If you have no `~/.config/sway/config` yet, sway is running from `/etc/sway/conf
 
 Write the paths with `~` or `$HOME`. Before a switch, the tool copies `~/.config/sway` into a temporary home directory whose `active` already points at the new theme, and runs `sway -C` there. A path written out in full would make that check read the old theme. When a theme has a `[sway]` table and no file under `~/.config/sway` mentions `themes/active/`, `apply` warns that sway will not follow the theme.
 
+**Or let the tool write them.** If your configuration already includes a directory of your own, as many do with a last line like `include ~/.config/sway/config.d/*`, this puts the three lines in a file there and leaves your configuration as it is:
+
+```sh
+sway-themectl include dawn
+```
+
+The file is `~/.config/sway/config.d/sway-themectl.conf`. `rollback` removes it, and so does `sway-themectl include --remove`. Know what it cannot do for you: both includes then come at the place where your configuration takes the directory in, so a line of your own above that place cannot use the theme's variables. If yours does, add the two lines by hand instead. `include` writes nothing when the directory is missing, when your configuration does not include it, or when your configuration already names a file under `~/.config/themes/active/`; in each case it says what to do.
+
 The `exec sway-themectl start` line starts the active theme's programs each time sway starts. Nothing else starts them at login. sway runs the line with the `PATH` your session began with, which may lack `~/.local/bin` even when your shell has it. If nothing starts at login, write the full path: `exec ~/.local/bin/sway-themectl start`.
 
 ### Other programs
@@ -157,7 +165,15 @@ required  gsettings  found    switches GTK applications between light and dark
 optional  mako       missing  skips link ~/.config/mako/config, process mako; notification popups; install mako to get themed notifications
 ```
 
-Add the include lines from the sway section above to your sway configuration. Then build the theme, see what a switch would do, and do it:
+A theme can also name the package that provides each requirement, per repository, and `packages` prints the ones this machine misses, one to a line, ready for your package manager:
+
+```sh
+sudo pacman -S --needed $(sway-themectl packages dawn arch)
+```
+
+Name the repository as the theme does (`arch`, `aur`, `debian`, and so on), or name none and the tool reads `/etc/os-release`. A requirement that the named repositories do not carry is told on standard error, with the repositories that do.
+
+Add the include lines from the sway section above to your sway configuration, or run `sway-themectl include dawn`. Then build the theme, see what a switch would do, and do it:
 
 ```sh
 sway-themectl build dawn
@@ -185,7 +201,7 @@ sway-themectl rollback --dry-run
 sway-themectl rollback
 ```
 
-Then remove the include lines from your sway configuration.
+Then remove the include lines from your sway configuration, if you added them by hand. A file that `include` wrote is gone with the rollback.
 
 ## Commands
 
@@ -194,6 +210,8 @@ sway-themectl list
 sway-themectl current
 sway-themectl status
 sway-themectl check <theme>
+sway-themectl packages <theme> [<repository>...] [--all]
+sway-themectl include [<theme>] [--remove] [--dry-run] [--force]
 sway-themectl apply <theme> [--only STEPS] [--system] [--dry-run] [--no-reload]
 sway-themectl start
 sway-themectl stop
@@ -210,6 +228,11 @@ sway-themectl --version
 - `current` prints the active theme as `<set>/<theme>`, or `none`.
 - `status` shows the active theme and its parent, whether each of its processes is running, its requirements as `check` prints them, the entries the last apply skipped, the copied files that are missing or changed since the tool wrote them ("ledger drift"), and whether the login screen step is pending.
 - `check <theme>` prints one line per requirement: its kind, its name, `found` or `missing`, and what follows from that. It changes nothing. It exits with status 1 when a hard requirement is missing.
+- `packages <theme>` prints the packages that provide what the theme misses on this machine, one to a line and nothing else, so the output can go straight to a package manager. Each `<repository>` is a name the theme's manifest uses; several are tried in order, and the first that has a requirement's package wins, as in `packages <theme> arch aur`. With none named, the tool takes the `ID` of `/etc/os-release` and then the words of its `ID_LIKE`. A missing requirement with no package in those repositories gets a line on standard error that names the repositories that do have it. `--all` lists the packages for every requirement, present or not.
+- `include [<theme>]` writes `~/.config/sway/config.d/sway-themectl.conf`, which includes the theme's `[sway]` files through `active` and starts the theme's programs with sway. The default theme is the active one. It reads your sway configuration and never writes to it. See "Hooking a theme into your configuration".
+  - `--remove` takes the file off again, if it is still as the tool wrote it.
+  - `--dry-run` prints what would happen and writes nothing.
+  - `--force` writes the file even when your configuration does not seem to include the directory, which the tool can only tell for plain paths and file-name patterns, or when it already names a file under `active`.
 - `apply <theme>` switches to the theme. See "What apply does".
   - `--only STEPS` runs only the named steps, given as a comma list of `link`, `copy`, `sway`, `processes`, `gsettings`, and `system`. It is meant for repairs. For example, `--only copy` puts the copies in place and leaves `active` alone.
   - `--system` also prints the root commands for the login screen.
@@ -219,12 +242,12 @@ sway-themectl --version
 - `rollback` takes the tool off. See "Rollback".
 - `new <theme>` creates a small skeleton theme. Name it as `<set>/<theme>` unless there is only one set. With `--from <theme>`, it copies an existing theme's own directory instead, and renames it. With `--from` and a bare name, the new theme goes into the same set as the one it copies.
 - `build <theme>` renders the set's templates with the theme's tokens into `<theme>/generated/`, and runs the build hooks. `apply` builds by itself, so you need this only to look at the result first.
-- `--version` prints the tool's name and version, such as `sway-themectl 0.1.0`.
+- `--version` prints the tool's name and version, such as `sway-themectl 0.2.0`.
 - `pick` shows the themes in a menu and applies the one you choose. The menu is `rofi -dmenu -p Theme`, unless `SWAY_THEMECTL_MENU` names another command. The menu command reads the theme names on its standard input and prints the choice. You can bind it to a key, for example `bindsym $mod+Shift+t exec sway-themectl pick`.
 
 The exit status is 0 on success, 1 on an error, 2 on a usage error, and 130 when you interrupt it. An error's first line starts with `sway-themectl: error:`. A failed `apply` prints what it undid after that line, and a sway configuration that `sway -C` rejects prints sway's own messages.
 
-`apply`, `pick`, and `rollback` take the lock in the state directory. A second run that starts while one is still going stops with an error, so a double-tapped key binding does no harm. Dry runs do not take the lock.
+`apply`, `pick`, `include`, and `rollback` take the lock in the state directory. A second run that starts while one is still going stops with an error, so a double-tapped key binding does no harm. Dry runs do not take the lock.
 
 ## Writing a theme
 
@@ -245,6 +268,11 @@ note = "the compositor"
 [[optional]]                     # a program the theme uses when it is there
 name = "mako"
 hint = "install mako"
+packages = { arch = "mako" }     # what provides it, per repository
+
+[[aside]]                        # something that must be out of the way while the theme is on
+path = "~/.config/mako/config.old"
+note = "why it cannot stay"
 
 [sway]
 vars = "sway/vars.conf"          # the files your sway configuration includes
@@ -278,6 +306,7 @@ post = [["rsvg-convert", "-o", "generated/wallpaper.png", "generated/wallpaper.s
 
 - `[sway]`: `vars` and `theme` are paths inside the theme, and `apply` checks that they exist. The tool does not copy them anywhere. Your sway configuration includes them through `active`.
 - `[[link]]` makes `dest` a symlink into the theme. `[[copy]]` makes `dest` a copy of the file `src`. `src` is relative to the theme and may not leave it. `dest` starts with `~/` or `/`, and must be inside your home directory.
+- `[[aside]]` names a file or a directory in your home directory that the theme cannot work beside, such as a file that makes a program ignore the configuration the theme links next to it. `apply` renames it to `<path>.bak`, exactly as it makes room at a destination, and `rollback` renames it back. So does an apply of a theme that does not name it. `note` says why. `check` shows whether it is in the way.
 - `[[process]]` is a program the theme runs while it is active:
   - `start` is the command that starts it, as a list of strings. It runs detached, from your home directory, and its output is appended to `~/.local/state/sway-themectl/process-logs/<name>.log`.
   - `stop` is the command that stops it.
@@ -354,6 +383,7 @@ A view is made only of directories and of symlinks into the layers. Anything els
 - `test` is a command that exits 0 when the thing is present. It is for things a `PATH` lookup cannot decide, such as a font or a GTK theme. It runs in the theme's directory, and may take up to 10 seconds. With a `test` and no `command`, only the test decides. With both, both must pass.
 - `note` says what it is for.
 - `hint` says what to do when it is missing, such as the package to install.
+- `packages` is a table from a repository's name to the package that provides the requirement there, or a list of packages when it takes several: `packages = { arch = ["kvantum", "kvantum-qt5"], debian = "qt-style-kvantum" }`. The names of the repositories are the theme author's to choose; the name of a distribution as its `/etc/os-release` gives it (`arch`, `debian`, `ubuntu`, `fedora`) lets `packages` find it unasked. Leave a repository out where it does not carry the thing. The `packages` command prints from this table.
 
 A `[[link]]`, `[[copy]]`, or `[[process]]` entry with `needs = "<name>"` is used only when that requirement is present. Otherwise, the apply skips it and says so in one line. A name that the theme does not declare is looked up as a command on `PATH`.
 
@@ -364,9 +394,9 @@ Before it changes anything, `apply` checks every hard requirement. When one is m
 `apply <theme>` works in this order:
 
 1. **Preflight.** It checks the hard requirements and builds the theme. It checks that every source file exists, that each `[[copy]]` source is a file, and that nothing on the way to a destination is a file where a directory has to be. It checks that the theme's view holds nothing the overlay cannot take (see "Inheritance and the overlay"). Then it runs `sway -C` against a temporary copy of your sway configuration whose `active` already points at the new theme. sway exits with status 0 for some errors in included files, so any `[ERROR]` line also fails the check. When `~/.config/sway/config` does not exist, or `sway` is not on your `PATH`, the check is skipped with a warning. If anything fails here, nothing outside the theme's `generated/` has changed.
-2. **link** puts each `[[link]]` in place. A link that an earlier apply made, and that the new theme does not declare, is removed if it still points where the tool pointed it. If that link had replaced something of yours, your original is renamed back from `<dest>.bak` at once, and the ledger forgets the destination.
+2. **link** first renames aside what each `[[aside]]` names, if it is there, and puts back what an earlier theme's `[[aside]]` moved that this theme does not name. Then it puts each `[[link]]` in place. A link that an earlier apply made, and that the new theme does not declare, is removed if it still points where the tool pointed it. If that link had replaced something of yours, your original is renamed back from `<dest>.bak` at once, and the ledger forgets the destination.
 3. **copy** puts each `[[copy]]` in place. A copy that the new theme does not declare stays where it is until `rollback`.
-4. **sway** points `active` at the new theme and runs `swaymsg reload`. The reload happens only when `SWAYSOCK` is set, which it is inside sway, and `--no-reload` was not given.
+4. **sway** rewrites the file that `include` wrote, if there is one and the new theme's `[sway]` files have other names. Then it points `active` at the new theme and runs `swaymsg reload`. The reload happens only when `SWAYSOCK` is set, which it is inside sway, and `--no-reload` was not given.
 5. **processes** stops the old theme's processes that the new theme does not declare, or declares with a different `start` command. Then it starts the new theme's processes that are not running, and waits up to 3 seconds for each one to come alive.
 6. **gsettings** sets each key. Without `gsettings` on your `PATH`, the step is skipped, and the apply says so in one line. A theme that declares a requirement named `gsettings` uses that requirement's check instead.
 7. **system** prints the login screen commands. It runs only with `--system`.
@@ -395,9 +425,9 @@ The tool saves the ledger before each change it makes. So if an apply is killed 
 `sway-themectl rollback` takes the tool off:
 
 1. It stops the active theme's processes.
-2. It removes each link and copied file in the ledger, but only where it is still what the tool wrote: a link that still points where the tool pointed it, or a copy whose content still matches. Anything else stays in place, and the tool says so.
+2. It removes each link and copied file in the ledger, and the file that `include` wrote, but only where it is still what the tool wrote: a link that still points where the tool pointed it, or a file whose content still matches. Anything else stays in place, and the tool says so.
 3. It removes the directories it created to hold destinations, if they are now empty.
-4. For each destination whose original the ledger recorded, it renames the backup back to `<dest>`. If something is still at `<dest>`, the backup stays where it is, and the tool says so.
+4. For each destination whose original the ledger recorded, and each thing an `[[aside]]` moved, it renames the backup back to `<dest>`. If something is still at `<dest>`, the backup stays where it is, and the tool says so.
 5. It sets each recorded gsettings key back to its old value. If that fails, it prints the command to run by hand.
 6. It removes `~/.config/themes/active` and the merged views, and clears the ledger. Files that others put in a view go to the overlay first, as described in "Inheritance and the overlay".
 

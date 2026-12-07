@@ -15,6 +15,8 @@ import contextlib
 import dataclasses
 import datetime as dt
 import fcntl
+import fnmatch
+import glob
 import hashlib
 import json
 import os
@@ -37,14 +39,17 @@ except ModuleNotFoundError:  # Python older than 3.11
     sys.exit("sway-themectl: needs Python 3.11 or newer")
 
 PROG = "sway-themectl"
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 SCHEMA = 1
 STEPS = ("link", "copy", "sway", "processes", "gsettings", "system")
 SDDM_DROPIN = f"/etc/sddm.conf.d/zz-{PROG}.conf"
 SDDM_THEMES_DIR = "/usr/share/sddm/themes"
 DEFAULT_MENU = ("rofi", "-dmenu", "-p", "Theme")
 
-NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
+NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*\Z")
+PACKAGE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9+_.:@-]*\Z")
+PLAIN_PATH_RE = re.compile(r"~/[A-Za-z0-9_./+-]+\Z")   # a path sh takes as written, and expands the ~ of
+SWAY_INCLUDE = f"config.d/{PROG}.conf"   # under ~/.config/sway: the file `include` writes
 HEALTH_TIMEOUT_S = 3.0
 HEALTH_POLL_S = 0.1
 TEST_TIMEOUT_S = 10.0
@@ -263,6 +268,7 @@ class Requirement:
     test: tuple[str, ...] = ()
     note: str = ""
     hint: str = ""
+    packages: tuple[tuple[str, tuple[str, ...]], ...] = ()   # (repository, the packages that provide it there)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -294,6 +300,13 @@ class FileEntry:
 
 
 @dataclasses.dataclass(frozen=True)
+class Aside:
+    """Something that must not be where it is while the theme is on: apply renames it out of the way."""
+    path: Path
+    note: str = ""
+
+
+@dataclasses.dataclass(frozen=True)
 class Manifest:
     name: str
     description: str = ""
@@ -302,6 +315,7 @@ class Manifest:
     processes: tuple[Process, ...] = ()
     links: tuple[FileEntry, ...] = ()
     copies: tuple[FileEntry, ...] = ()
+    asides: tuple[Aside, ...] = ()
     sway_vars: str = ""
     sway_theme: str = ""
     gsettings: dict[str, dict[str, Any]] = dataclasses.field(default_factory=dict)
@@ -345,13 +359,28 @@ def _needs(table: dict, where: str) -> str:
     return needs
 
 
+def _parse_packages(table: dict, where: str) -> tuple[tuple[str, tuple[str, ...]], ...]:
+    """`packages`: a table from a repository's name to the package, or the list of packages, that
+    provide the requirement there."""
+    found = []
+    for repo, names in _typed(table, "packages", dict, where, {}).items():
+        names = [names] if isinstance(names, str) else names
+        if not isinstance(names, list) or not names or not all(isinstance(name, str) and PACKAGE_RE.match(name)
+                                                               for name in names):
+            raise ToolError(f"{where}: packages.{repo} must be a package name or a list of package names")
+        if not NAME_RE.match(repo):
+            raise ToolError(f"{where}: packages: '{repo}' is not a repository's name (letters, digits, '_', '.', '-')")
+        found.append((repo, tuple(names)))
+    return tuple(found)
+
+
 def _parse_requirements(raw: dict, where: str) -> tuple[Requirement, ...]:
     """[[requires]] then [[optional]]; a name may be declared once per manifest."""
     found = []
     for key, required in (("requires", True), ("optional", False)):
         for index, row in enumerate(_typed(raw, key, list, where, [])):
             here = f"{where} {key}[{index}]"
-            table = _table(row, ("name", "command", "test", "note", "hint"), here)
+            table = _table(row, ("name", "command", "test", "note", "hint", "packages"), here)
             found.append(Requirement(
                 name=check_name(_typed(table, "name", str, here, ""), "requirement name"),
                 required=required,
@@ -359,6 +388,7 @@ def _parse_requirements(raw: dict, where: str) -> tuple[Requirement, ...]:
                 test=_argv(table, "test", here, required=False),
                 note=_typed(table, "note", str, here, ""),
                 hint=_typed(table, "hint", str, here, ""),
+                packages=_parse_packages(table, here),
             ))
     names = [req.name for req in found]
     twice = sorted({name for name in names if names.count(name) > 1})
@@ -390,6 +420,17 @@ def _parse_entries(ctx: Context, rows: Any, where: str) -> tuple[FileEntry, ...]
     return tuple(entries)
 
 
+def _parse_asides(ctx: Context, rows: Any, where: str) -> tuple[Aside, ...]:
+    if not isinstance(rows, list):
+        raise ToolError(f"{where}: must be an array of tables")
+    asides = []
+    for index, row in enumerate(rows):
+        here = f"{where}[{index}]"
+        table = _table(row, ("path", "note"), here)
+        asides.append(Aside(ctx.expand(_typed(table, "path", str, here, ""), here), _typed(table, "note", str, here, "")))
+    return tuple(asides)
+
+
 def _parse_gsettings(raw: Any, where: str) -> dict[str, dict[str, Any]]:
     if not isinstance(raw, dict) or not all(isinstance(table, dict) for table in raw.values()):
         raise ToolError(f"{where}: must be a table of schema tables")
@@ -418,7 +459,7 @@ def parse_manifest(ctx: Context, theme_dir: Path) -> Manifest:
         raise ToolError(f"{path}: {err}") from None
     where = str(path)
     _reject_unknown(raw, ("schema", "name", "description", "extends", "requires", "optional", "process",
-                          "link", "copy", "sway", "gsettings", "system", "build"), where)
+                          "link", "copy", "aside", "sway", "gsettings", "system", "build"), where)
     if raw.get("schema") != SCHEMA:
         raise ToolError(f"{where}: unsupported schema {raw.get('schema')!r} (expected {SCHEMA})")
     sway = _typed(raw, "sway", dict, where, {})
@@ -437,6 +478,7 @@ def parse_manifest(ctx: Context, theme_dir: Path) -> Manifest:
                         for i, row in enumerate(_typed(raw, "process", list, where, []))),
         links=_parse_entries(ctx, raw.get("link", []), f"{where} link"),
         copies=_parse_entries(ctx, raw.get("copy", []), f"{where} copy"),
+        asides=_parse_asides(ctx, raw.get("aside", []), f"{where} aside"),
         sway_vars=_typed(sway, "vars", str, where, ""),
         sway_theme=_typed(sway, "theme", str, where, ""),
         gsettings=_parse_gsettings(raw.get("gsettings", {}), f"{where} gsettings"),
@@ -452,7 +494,7 @@ def _merge_by(parent: Iterable, child: Iterable, key: Callable) -> tuple:
 
 
 def merge_manifests(parent: Manifest, child: Manifest) -> Manifest:
-    """Child wins on conflict; lists merge by identity (requirement name, process name, destination)."""
+    """Child wins on conflict; lists merge by identity (requirement name, process name, destination, path)."""
     gsettings = {schema: dict(keys) for schema, keys in parent.gsettings.items()}
     for schema, keys in child.gsettings.items():
         gsettings.setdefault(schema, {}).update(keys)
@@ -463,6 +505,7 @@ def merge_manifests(parent: Manifest, child: Manifest) -> Manifest:
         processes=_merge_by(parent.processes, child.processes, lambda p: p.name),
         links=_merge_by(parent.links, child.links, lambda e: e.dest),
         copies=_merge_by(parent.copies, child.copies, lambda e: e.dest),
+        asides=_merge_by(parent.asides, child.asides, lambda a: a.path),
         sway_vars=child.sway_vars or parent.sway_vars,
         sway_theme=child.sway_theme or parent.sway_theme,
         gsettings=gsettings,
@@ -813,6 +856,35 @@ class Probe:
         return "; ".join(part for part in (lead, note, hint) if part)
 
 
+def aside_report(ctx: Context, theme: Theme) -> list[str]:
+    """One line per [[aside]] entry: whether what it names is in the way here, and what apply will do."""
+    lines = []
+    for entry in theme.manifest.asides:
+        here = os.path.lexists(entry.path)
+        text = f"apply renames it to {ctx.tilde(free_backup_path(entry.path))}, and rollback puts it back" if here else ""
+        lines.append(f"aside     {ctx.tilde(entry.path)}  {'in the way' if here else 'clear'}  "
+                     f"{'; '.join(part for part in (text, entry.note) if part)}".rstrip())
+    return lines
+
+
+def os_release_repos(ctx: Context) -> list[str]:
+    """The repository names /etc/os-release suggests for this system: its ID, then each word of its ID_LIKE."""
+    try:
+        text = ctx.system_path("/etc/os-release").read_text(encoding="utf-8")
+    except OSError:
+        return []
+    fields = {}
+    for line in text.splitlines():
+        key, sep, value = line.partition("=")
+        if sep:
+            fields[key.strip()] = value.strip().strip("\"'")
+    return list(dict.fromkeys(word for word in (fields.get("ID", ""), *fields.get("ID_LIKE", "").split()) if word))
+
+
+def known_repos(theme: Theme) -> list[str]:
+    return sorted({repo for req in theme.manifest.requirements for repo, _ in req.packages})
+
+
 # --------------------------------------------------------------------------- #
 # Ledger
 
@@ -825,6 +897,7 @@ class Ledger:
     nothing ("absent"), or the `~/` path the original was renamed to, <dest>.bak unless that name
     was taken. A destination the tool takes off again before rollback, a stale link, leaves
     `originals` once nothing of it waits in its backup.
+    `asides` lists the places a theme's [[aside]] entries emptied; what was there is in `originals`.
     `made_dirs` lists the directories created for destinations. `gsettings` holds each key's
     value from before its first change, and `sddm_themes` whether each login screen theme
     directory existed before its copy command was first printed. `skipped` lists the entries the
@@ -842,6 +915,7 @@ class Ledger:
         self.copies: dict[str, str] = dict(data.get("copies", {}))
         self.links: dict[str, str] = dict(data.get("links", {}))
         self.originals: dict[str, str] = dict(data.get("originals", {}))
+        self.asides: list[str] = list(data.get("asides", []))
         self.made_dirs: list[str] = list(data.get("made_dirs", []))
         self.gsettings: dict[str, dict[str, str]] = {schema: dict(keys)
                                                      for schema, keys in data.get("gsettings", {}).items()}
@@ -849,7 +923,7 @@ class Ledger:
         self.skipped: list[str] = list(data.get("skipped", []))
 
     def as_dict(self) -> dict[str, Any]:
-        return {"copies": self.copies, "links": self.links, "originals": self.originals,
+        return {"copies": self.copies, "links": self.links, "originals": self.originals, "asides": self.asides,
                 "made_dirs": self.made_dirs, "gsettings": self.gsettings,
                 "sddm_themes": self.sddm_themes, "skipped": self.skipped}
 
@@ -1131,6 +1205,62 @@ def sway_config_mentions_active(ctx: Context) -> bool:
     return False
 
 
+def _sway_path(ctx: Context, word: str, base: Path) -> str:
+    """A path as an `include` line of a sway configuration in directory `base` spells it, made absolute."""
+    word = word.strip("\"'")
+    for name, value in (("${HOME}", ctx.home), ("$HOME", ctx.home), ("${XDG_CONFIG_HOME}", ctx.home / ".config"),
+                        ("$XDG_CONFIG_HOME", ctx.home / ".config")):
+        word = word.replace(name, str(value))
+    if word == "~" or word.startswith("~/"):
+        word = str(ctx.home) + word[1:]
+    return os.path.normpath(word if word.startswith("/") else str(base / word))
+
+
+def sway_includes(ctx: Context, target: Path) -> bool:
+    """Whether ~/.config/sway/config, or a file it includes, has an `include` line that takes in `target`.
+
+    Only a pattern in the file name is understood (`config.d/*`), not one in a directory's name,
+    nor anything a shell would have to work out; such a line is not seen.
+    """
+    seen: set[Path] = set()
+    todo = [ctx.home / ".config/sway/config"]
+    while todo and len(seen) < 64:
+        path = todo.pop()
+        if path in seen:
+            continue
+        seen.add(path)
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        for line in text.splitlines():
+            words = line.split()
+            if len(words) < 2 or words[0] != "include":
+                continue
+            for word in words[1:]:
+                pattern = _sway_path(ctx, word, path.parent)
+                directory, name = os.path.split(pattern)
+                if directory == str(target.parent) and fnmatch.fnmatchcase(target.name, name):
+                    return True
+                todo += [Path(found) for found in glob.glob(pattern) if Path(found).is_file()]
+    return False
+
+
+def sway_include_text(ctx: Context, theme: Theme) -> str:
+    """What the include file holds for `theme`: a line for each of its [sway] files, through
+    `active`, and the line that starts the theme's programs with sway. The tool is named by the
+    path it was run by, since sway's own PATH may be shorter than a shell's."""
+    lines = [f"include {ctx.tilde(ctx.active_link)}/{rel}" for rel in (theme.manifest.sway_vars, theme.manifest.sway_theme)
+             if rel]
+    if not lines:
+        raise ToolError(f"theme '{theme.qualified}' has no [sway] files to include")
+    tool = Path(os.path.abspath(sys.argv[0]))
+    # sway hands the line to sh: a plain ~/ path is expanded there, and any other is quoted whole.
+    word = ctx.tilde(tool) if PLAIN_PATH_RE.match(ctx.tilde(tool)) else shlex.quote(str(tool))
+    return (f"# Written by `{PROG} include`. It makes sway follow the active theme, and start its programs.\n"
+            f"# Take it off with: {PROG} include --remove\n" + "\n".join(lines) + f"\nexec {word} start\n")
+
+
 def check_sway_config(ctx: Context, theme: Theme, log: Log) -> None:
     """Run `sway -C` against a temporary config tree whose `active` already points at `theme`.
 
@@ -1259,13 +1389,20 @@ class ApplyRun:
         for entry in (*manifest.links, *manifest.copies):
             if self.probe.usable(entry):
                 self.check_parents(entry.dest)
+        written = {entry.dest for entry in (*manifest.links, *manifest.copies)}
+        for aside in manifest.asides:
+            clash = next((dest for dest in sorted(written)
+                          if dest == aside.path or aside.path in dest.parents or dest in aside.path.parents), None)
+            if clash is not None:
+                raise ToolError(f"theme '{self.theme.qualified}' names {self.ctx.tilde(aside.path)} as an [[aside]], "
+                                f"which is, holds, or lies inside its destination {self.ctx.tilde(clash)}")
         for rel in (manifest.sway_vars, manifest.sway_theme):
             if rel:
                 self.source(rel, "sway include")
         if (manifest.sway_vars or manifest.sway_theme) and (self.ctx.home / ".config/sway").is_dir() \
                 and not sway_config_mentions_active(self.ctx):
             self.log.warn(f"nothing under ~/.config/sway includes {self.ctx.tilde(self.ctx.active_link)}/; "
-                          "sway will not follow the theme (see the README)")
+                          f"sway will not follow the theme (see the README, or run: {PROG} include)")
 
     def preflight_requirements(self) -> None:
         missing = self.probe.missing_required()
@@ -1324,6 +1461,7 @@ class ApplyRun:
         wanted = {self.ctx.tilde(entry.dest) for entry in links}
         for key in sorted(set(self.ledger.links) - wanted):
             self._remove_stale_link(key)
+        self.move_asides()       # after the stale links: one of them may lie where an aside clears
         for entry in links:
             key = self.ctx.tilde(entry.dest)
             target = str(self.theme.root(self.ctx) / entry.src)
@@ -1335,6 +1473,43 @@ class ApplyRun:
                 self.ledger.save()
                 atomic_symlink(target, entry.dest)
                 self.wrote_files = True
+
+    def move_asides(self) -> None:
+        """Rename out of the way what the theme's [[aside]] entries name, and put back what an
+        earlier theme's entries moved that this theme does not ask for."""
+        wanted = {self.ctx.tilde(entry.path) for entry in self.theme.manifest.asides}
+        for key in sorted(set(self.ledger.asides) - wanted):
+            self._restore_aside(key)
+        for entry in self.theme.manifest.asides:
+            key = self.ctx.tilde(entry.path)
+            if not os.path.lexists(entry.path):
+                continue
+            self.log.info("aside", f"move {key} aside" + (f": {entry.note}" if entry.note else ""), dest=entry.path)
+            if not self.dry and key not in self.ledger.asides:
+                self.ledger.asides.append(key)
+            self._make_room(key, entry.path, "foreign")
+
+    def _restore_aside(self, key: str) -> None:
+        """Put back what an [[aside]] entry moved, unless it is gone or something is in the way.
+
+        The ledger then forgets the place, unless its original still waits in its backup.
+        """
+        dest = self.ctx.untilde(key)
+        recorded = self.ledger.originals.get(key, "absent")
+        bak = None if recorded == "absent" else self.ctx.untilde(recorded)
+        waiting = bak is not None and os.path.lexists(bak)
+        if waiting and not os.path.lexists(dest):
+            self.log.info("aside.restore", f"put back {key} from {recorded}", dest=dest)
+            if not self.dry:
+                os.rename(bak, dest)
+                waiting = False
+        elif waiting:
+            self.log.info("aside.keep", f"leave {recorded} where it is: {key} is in the way", dest=dest)
+        if not self.dry:
+            self.ledger.asides.remove(key)
+            if not waiting:
+                self.ledger.originals.pop(key, None)
+            self.ledger.save()
 
     def step_copy(self) -> None:
         for entry in self.theme.manifest.copies:
@@ -1357,7 +1532,25 @@ class ApplyRun:
             install_file(src, entry.dest)
             self.wrote_files = True
 
+    def refresh_sway_include(self) -> None:
+        """Keep the file `include` wrote in step with this theme's [sway] files, while it is still as written."""
+        target = self.ctx.home / ".config/sway" / SWAY_INCLUDE
+        key = self.ctx.tilde(target)
+        if key not in self.ledger.copies or self.ledger.owner(key, target) != "ours":
+            return
+        text = sway_include_text(self.ctx, self.theme)
+        digest = hashlib.sha256(text.encode()).hexdigest()
+        if digest == self.ledger.copies[key]:
+            return
+        self.log.info("include", f"rewrite {key} for {self.theme.qualified}", dest=target)
+        if not self.dry:
+            self.ledger.copies[key] = digest
+            self.ledger.save()
+            write_atomic(target, text)
+
     def step_sway(self) -> None:
+        if self.theme.manifest.sway_vars or self.theme.manifest.sway_theme:
+            self.refresh_sway_include()
         if self.dry:
             self.log.info("flip", f"would point active -> {self.theme.qualified}")
         else:
@@ -1714,7 +1907,7 @@ def cmd_status(ctx: Context, args: argparse.Namespace) -> int:
             state = ("alive" if runner.is_alive(proc) else "NOT running") if runner.probe.usable(proc) \
                 else f"skipped (needs {proc.needs})"
             print(f"  process {proc.name}: {state}")
-        lines = runner.probe.report()
+        lines = [*runner.probe.report(), *aside_report(ctx, theme)]
         print("requirements:" + ("" if lines else " none"))
         for line in lines:
             print(f"  {line}")
@@ -1744,9 +1937,104 @@ def cmd_check(ctx: Context, args: argparse.Namespace) -> int:
     lines = probe.report()
     if not lines:
         print(f"{theme.qualified} declares no requirements")
-    for line in lines:
+    for line in (*lines, *aside_report(ctx, theme)):
         print(line)
+    missing = [req for req in theme.manifest.requirements if not probe(req.name)]
+    if any(req.packages for req in missing):
+        print(f"packages for what is missing: {PROG} packages {args.name}")
     return 1 if probe.missing_required() else 0
+
+
+def cmd_packages(ctx: Context, args: argparse.Namespace) -> int:
+    """Print the packages that provide what the theme misses here, one to a line, for the
+    repositories named or, with none named, those /etc/os-release suggests. A requirement with
+    no package in them is told on standard error, which leaves the list fit for a command line."""
+    theme = load_theme(ctx, args.name)
+    known = known_repos(theme)
+    if not known:
+        raise ToolError(f"theme '{theme.qualified}' names no packages")
+    having = f"it names packages for: {', '.join(known)}"
+    unknown = [repo for repo in args.repos if repo not in known]
+    if unknown:
+        raise ToolError(f"theme '{theme.qualified}' names no packages for {', '.join(unknown)}; {having}")
+    repos = list(dict.fromkeys(args.repos)) or [repo for repo in os_release_repos(ctx) if repo in known]
+    if not repos:
+        raise ToolError(f"cannot tell this system's repository from /etc/os-release; name one, as in "
+                        f"`{PROG} packages {args.name} {known[0]}`; {having}")
+    probe = Probe(ctx, theme)
+    wanted: list[str] = []
+    for req in sorted(theme.manifest.requirements, key=lambda req: not req.required):
+        if not args.all and probe(req.name):
+            continue
+        by_repo = dict(req.packages)
+        names = next((by_repo[repo] for repo in repos if repo in by_repo), None)
+        if names is not None:
+            wanted += [name for name in names if name not in wanted]
+            continue
+        elsewhere = "; ".join(f"{repo}: {' '.join(found)}" for repo, found in req.packages)
+        print(f"{PROG}: no package for {req.name} in {', '.join(repos)}"
+              + (f" (in {elsewhere})" if elsewhere else "") + (f"; {req.hint}" if req.hint else ""), file=sys.stderr)
+    for name in wanted:
+        print(name)
+    if not wanted and all(probe(req.name) for req in theme.manifest.requirements):
+        print(f"{PROG}: nothing that '{theme.qualified}' uses is missing here", file=sys.stderr)
+    return 0
+
+
+def cmd_include(ctx: Context, args: argparse.Namespace) -> int:
+    """Write, or with --remove take off, the file under ~/.config/sway/config.d that includes the
+    theme's [sway] files. The person's own sway configuration is read and never written."""
+    log = Log(None if args.dry_run else ctx.journal_path, args.dry_run)
+    sway_dir = ctx.home / ".config/sway"
+    target = sway_dir / SWAY_INCLUDE
+    key = ctx.tilde(target)
+    with contextlib.nullcontext() if args.dry_run else state_lock(ctx):
+        ledger = Ledger(ctx.ledger_path)
+        state = ledger.owner(key, target)
+        if args.remove:
+            if state == "absent":
+                print(f"no {key} to remove")
+            elif state != "ours":
+                raise ToolError(f"{key} is not as {PROG} wrote it; it is left alone")
+            else:
+                log.info("include.remove", f"remove {key}", dest=target)
+                if not args.dry_run:
+                    target.unlink()
+                    del ledger.copies[key]
+                    ledger.originals.pop(key, None)
+                    ledger.save()
+            return 0
+        theme = load_theme(ctx, args.name) if args.name else load_active(ctx, log)
+        if theme is None:
+            raise ToolError("no theme is active; name the theme whose sway files to include")
+        text = sway_include_text(ctx, theme)
+        digest = hashlib.sha256(text.encode()).hexdigest()
+        if state == "ours" and ledger.copies[key] == digest:
+            print(f"{key} is already in place")
+            return 0
+        if state in ("foreign", "changed"):
+            raise ToolError(f"{key} exists and is not as {PROG} wrote it; move it away first")
+        if not (sway_dir / "config").is_file():
+            raise ToolError("no ~/.config/sway/config; sway runs from /etc/sway/config. Copy that file to "
+                            "~/.config/sway/config first (see the README)")
+        line = f"include {ctx.tilde(target.parent)}/*"
+        if not target.parent.is_dir():
+            raise ToolError(f"no {ctx.tilde(target.parent)}/; make that directory and add this line to the end of "
+                            f"~/.config/sway/config:\n  {line}")
+        if state == "absent" and sway_config_mentions_active(ctx) and not args.force:
+            raise ToolError(f"your sway configuration already includes files under {ctx.tilde(ctx.active_link)}/; "
+                            "a second include would load the theme twice. Remove those lines first, or pass --force")
+        if not sway_includes(ctx, target) and not args.force:
+            raise ToolError(f"~/.config/sway/config does not seem to include {ctx.tilde(target.parent)}/; add this "
+                            f"line to the end of it, or pass --force if it does in a way {PROG} cannot read:\n  {line}")
+        log.info("include", f"write {key}", dest=target)
+        if not args.dry_run:
+            ledger.originals.setdefault(key, "absent")
+            ledger.copies[key] = digest
+            ledger.save()
+            write_atomic(target, text)
+    print(f"sway reads it at its next reload; `{PROG} apply {theme.qualified}` reloads sway")
+    return 0
 
 
 def cmd_apply(ctx: Context, args: argparse.Namespace) -> int:
@@ -1966,6 +2254,19 @@ def build_parser() -> argparse.ArgumentParser:
                               "ledger drift, and pending system steps")
     check = add("check", cmd_check, "show which of a theme's requirements this machine has; changes nothing")
     check.add_argument("name", help=theme_help)
+    packages = add("packages", cmd_packages, "print the packages that provide what a theme misses here, one to a line")
+    packages.add_argument("name", help=theme_help)
+    packages.add_argument("repos", nargs="*", metavar="repository",
+                          help="a repository the theme names packages for, such as arch or debian; several are "
+                               "tried in order; the default is what /etc/os-release says")
+    packages.add_argument("--all", action="store_true", help="list the packages for every requirement, not only the missing")
+    include = add("include", cmd_include, "write a file under ~/.config/sway/config.d that includes the theme's "
+                                          "sway files; your own sway configuration is not changed")
+    include.add_argument("name", nargs="?", help=theme_help + "; the default is the active theme")
+    include.add_argument("--remove", action="store_true", help="take the file off again")
+    include.add_argument("--dry-run", action="store_true", help="show what would happen; write nothing")
+    include.add_argument("--force", action="store_true", help="write the file even if your configuration does not "
+                                                              "seem to include the directory, or already names the theme")
     apply = add("apply", cmd_apply, "switch to a theme")
     apply.add_argument("name", help=theme_help)
     apply.add_argument("--only", type=csv_steps, default=[], metavar="STEPS",
