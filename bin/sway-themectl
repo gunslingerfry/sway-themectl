@@ -54,6 +54,7 @@ SWAY_INCLUDE = f"config.d/{PROG}.conf"   # under ~/.config/sway: the file `inclu
 SWAY_FILE = f"config.d/zz-{PROG}.conf"    # under ~/.config/sway: the theme's sway file, named to be read last
 HEALTH_TIMEOUT_S = 3.0
 HEALTH_POLL_S = 0.1
+CHECK_DELAYS_S = (3.0, 20.0)   # after `start`, when its detached child looks for another bar or a bus name taken
 TEST_TIMEOUT_S = 10.0
 ACTIVE = "active"
 TOKENS = "tokens.json"
@@ -130,6 +131,11 @@ class Context:
     def offers_path(self) -> Path:
         """The offers that were last on, with their lines, so that one the next theme lacks comes back later."""
         return self.state_dir / "offers.json"
+
+    @property
+    def warned_path(self) -> Path:
+        """The swaynag warnings `start` has shown in this login."""
+        return self.state_dir / "warned.json"
 
     @property
     def current_path(self) -> Path:
@@ -1197,7 +1203,7 @@ class Processes:
         # A process that survives its own stop command (e.g. a crash handler relaunching it on exit)
         # gets SIGTERM, then SIGKILL, on the ids its `pid` command reports.
         for sig in (signal.SIGTERM, signal.SIGKILL):
-            pids = self._pids(proc)
+            pids = self.pids(proc)
             if not pids:
                 break
             self.log.warn(f"{proc.name} survived its stop command; sending {sig.name} to {pids}")
@@ -1229,7 +1235,7 @@ class Processes:
             time.sleep(HEALTH_POLL_S)
         return not self.is_alive(proc)
 
-    def _pids(self, proc: Process) -> list[int]:
+    def pids(self, proc: Process) -> list[int]:
         """Process ids named by the pid command's output; anything that is not an integer is ignored."""
         out = run_tool(proc.pid_argv, env=self.env).stdout
         return [int(word) for word in out.split() if word.isdigit()]
@@ -1756,6 +1762,164 @@ def write_sway_file(ctx: Context, ledger: Ledger, plan: SwayFilePlan) -> None:
     save_offers(ctx, plan.saved)
 
 
+# --------------------------------------------------------------------------- #
+# What a running session shows: other bars, and who owns an offer's bus name
+
+
+LAYERS = {0: "background", 1: "bottom", 2: "top", 3: "overlay"}   # as a number, in case sway gives one
+
+
+@dataclasses.dataclass(frozen=True)
+class OtherBar:
+    name: str
+    edge: str   # top, bottom, left, or right
+
+
+def _number(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def strip_edge(x: float, y: float, w: float, h: float, width: float, height: float) -> str:
+    """The edge of a `width` x `height` screen along which a surface at x, y (relative to the screen),
+    `w` wide and `h` high, lies as a bar: at least half the screen long, at most 15% of it thick, and
+    touching that edge. "" for any other shape."""
+    if w >= width / 2 and h <= height * 0.15:
+        if y <= 0:
+            return "top"
+        if y + h >= height:
+            return "bottom"
+    if h >= height / 2 and w <= width * 0.15:
+        if x <= 0:
+            return "left"
+        if x + w >= width:
+            return "right"
+    return ""
+
+
+def other_bars(theme: Theme) -> list[OtherBar]:
+    """The layer surfaces sway reports (`swaymsg -t get_outputs`) that are another bar: on the top or
+    bottom layer, named by none of the theme's [frame] surfaces, and strips along an edge of their
+    screen. A surface's extent is taken as relative to its screen and, failing that, as absolute."""
+    outputs = swaymsg_json("get_outputs")
+    found: list[OtherBar] = []
+    for output in outputs if isinstance(outputs, list) else ():
+        rect = output.get("rect") if isinstance(output, dict) else None
+        if not (isinstance(rect, dict) and all(_number(rect.get(key)) for key in ("x", "y", "width", "height"))
+                and rect["width"] > 0 and rect["height"] > 0):
+            continue
+        for surface in output.get("layer_shell_surfaces") or ():
+            if not isinstance(surface, dict):
+                continue
+            name, layer, extent = surface.get("namespace"), surface.get("layer"), surface.get("extent")
+            layer = LAYERS.get(layer, layer) if isinstance(layer, int) else layer
+            if not (isinstance(name, str) and layer in ("top", "bottom") and not theme.manifest.frame.owns(name)
+                    and isinstance(extent, dict) and all(_number(extent.get(key)) for key in ("x", "y", "width", "height"))):
+                continue
+            size = (extent["width"], extent["height"], rect["width"], rect["height"])
+            edge = (strip_edge(extent["x"], extent["y"], *size)
+                    or strip_edge(extent["x"] - rect["x"], extent["y"] - rect["y"], *size))
+            if edge and OtherBar(name, edge) not in found:
+                found.append(OtherBar(name, edge))
+    return found
+
+
+def bus_owner(bus_name: str) -> tuple[int, str] | None:
+    """The pid and program of whoever owns `bus_name` on the session bus (`busctl --user status`);
+    None without busctl, or when no one does."""
+    if shutil.which("busctl") is None:
+        return None
+    try:
+        result = run_tool(["busctl", "--user", "status", bus_name], timeout=TEST_TIMEOUT_S)
+    except (ToolError, subprocess.TimeoutExpired):
+        return None
+    fields = dict(line.partition("=")[::2] for line in result.stdout.splitlines() if "=" in line)
+    pid = fields.get("PID", "").strip()
+    if result.returncode != 0 or not pid.isdigit():
+        return None
+    return int(pid), (fields.get("Exe") or fields.get("Comm") or f"process {pid}").strip()
+
+
+def start_warnings(ctx: Context, runner: Processes) -> list[tuple[str, str]]:
+    """(key, message) for each thing to warn of now: another bar beside the theme's own, and a bus name
+    that an offer that is on needs, owned by a program other than that offer's process."""
+    theme = runner.theme
+    warnings = []
+    if theme.manifest.frame.draws_bar:
+        warnings += [(f"bar:{bar.name}", f"Another bar is showing beside the theme's: {bar.name}, along the {bar.edge} edge.")
+                     for bar in other_bars(theme)]
+    states = offer_states(ctx, theme)
+    processes = {proc.name: proc for proc in theme.manifest.processes}
+    for offer in theme.manifest.offers:
+        if not (offer.bus_name and states.get(offer.name)):
+            continue
+        owner = bus_owner(offer.bus_name)
+        if owner is None or owner[0] in runner.pids(processes[offer.process]):
+            continue
+        commands = [service.mask_command for service in bus_services(ctx, offer.bus_name) if service.mask_command]
+        warnings.append((f"bus:{offer.bus_name}",
+                         f"{owner[1]} owns {offer.bus_name}, not the theme's {offer.process}, so the theme's "
+                         f"{offer.name} cannot work." + (f" Run: {'; '.join(commands)}" if commands else "")))
+    return warnings
+
+
+def nag_once(ctx: Context, log: Log, key: str, message: str) -> None:
+    """Show a swaynag warning, unless one with this key was shown already in this login (this sway socket)."""
+    login = os.environ.get("SWAYSOCK", "")
+    try:
+        data = json.loads(ctx.warned_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        data = {}
+    shown = data.get("shown", []) if isinstance(data, dict) and data.get("login") == login else []
+    if key in shown:
+        return
+    try:
+        subprocess.Popen(["swaynag", "-t", "warning", "-m", message], stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    except OSError:
+        return
+    log.event("swaynag", key=key)
+    write_atomic(ctx.warned_path, json.dumps({"login": login, "shown": [*shown, key]}) + "\n")
+
+
+def check_delays() -> tuple[float, ...]:
+    """CHECK_DELAYS_S, or the seconds $SWAY_THEMECTL_CHECK_DELAYS lists, comma-separated (the tests use it)."""
+    text = os.environ.get("SWAY_THEMECTL_CHECK_DELAYS", "")
+    try:
+        delays = tuple(float(word) for word in text.split(",")) if text else CHECK_DELAYS_S
+    except ValueError:
+        return CHECK_DELAYS_S
+    return delays if all(delay >= 0 for delay in delays) else CHECK_DELAYS_S
+
+
+def start_checks(ctx: Context, runner: Processes) -> None:
+    """After `start`, from a detached child so that `start` returns at once: a few seconds after the
+    processes started, and again about twenty seconds later, show a swaynag warning for each of
+    `start_warnings`, once per login. Only with the tool's sway file, a running sway, and swaynag."""
+    manifest = runner.theme.manifest
+    if not os.environ.get("SWAYSOCK") or shutil.which("swaynag") is None:
+        return
+    if not manifest.frame.draws_bar and not any(offer.bus_name for offer in manifest.offers):
+        return
+    if read_own_sway_file(ctx, Ledger(ctx.ledger_path)) is None:
+        return
+    sys.stdout.flush()
+    sys.stderr.flush()
+    if os.fork() != 0:
+        return
+    try:
+        os.setsid()
+        null = os.open(os.devnull, os.O_RDWR)
+        for fd in (0, 1, 2):        # let go of the caller's pipes and terminal
+            os.dup2(null, fd)
+        for delay in check_delays():
+            time.sleep(delay)
+            for key, message in start_warnings(ctx, runner):
+                nag_once(ctx, runner.log, key, message)
+        runner.log.event("start.checks.done")
+    finally:
+        os._exit(0)
+
+
 def check_sway_config(ctx: Context, theme: Theme, log: Log) -> None:
     """Run `sway -C` against a temporary config tree whose `active` already points at `theme`.
 
@@ -1857,6 +2021,8 @@ class ApplyRun:
                 self.ledger.save()
         if not self.dry:
             self.reload_kept_processes()
+        if "sway" in self.options.steps():
+            self.report_other_bars()
         self.log.event("apply.done", to=self.theme.qualified)
         if "system" not in self.options.steps() and self._sddm_pending():
             print("system steps pending; rerun with --system to print the sudo commands")
@@ -1868,6 +2034,12 @@ class ApplyRun:
         for proc in runner.usable:
             if proc.reload and proc.name not in self.started and runner.is_alive(proc):
                 runner.reload(proc)
+
+    def report_other_bars(self) -> None:
+        """With the tool's sway file and a theme that draws its own bar, say which other bars sway shows now."""
+        if self.theme.manifest.frame.draws_bar and read_own_sway_file(self.ctx, self.ledger) is not None:
+            for bar in other_bars(self.theme):
+                self.log.info("bar.other", f"another bar: {bar.name}, along the {bar.edge} edge", name=bar.name)
 
     # -- preflight -----------------------------------------------------------
 
@@ -2717,7 +2889,9 @@ def _active_runner(ctx: Context, gated: bool = True) -> Processes:
 
 
 def cmd_start(ctx: Context, args: argparse.Namespace) -> int:
-    _active_runner(ctx).start_missing()
+    runner = _active_runner(ctx)
+    runner.start_missing()
+    start_checks(ctx, runner)
     return 0
 
 
