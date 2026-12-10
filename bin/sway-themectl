@@ -313,6 +313,42 @@ class Aside:
 
 
 @dataclasses.dataclass(frozen=True)
+class Frame:
+    """[frame]: what the theme draws itself. None is a key the manifest leaves out, so that `extends` merges key by key."""
+    bar: bool | None = None
+    surfaces: tuple[str, ...] | None = None    # shell patterns naming the theme's own layer surfaces
+
+    @property
+    def draws_bar(self) -> bool:
+        return bool(self.bar)
+
+    def owns(self, namespace: str) -> bool:
+        """Whether a layer surface of this name is one of the theme's own."""
+        return any(fnmatch.fnmatchcase(namespace, pattern) for pattern in self.surfaces or ())
+
+
+@dataclasses.dataclass(frozen=True)
+class Offer:
+    """An [[offer]]: sway lines, a process, or both, that the theme's sway file holds off until the person turns them on."""
+    name: str
+    about: str
+    note: tuple[str, ...] = ()
+    sway: tuple[str, ...] = ()
+    process: str = ""
+    bus_name: str = ""
+
+    @property
+    def switch(self) -> str:
+        """The line that records the choice for an offer with a process: valid sway that does nothing else."""
+        return f"set $sway_themectl_{self.name.replace('-', '_')} on"
+
+    @property
+    def lines(self) -> tuple[str, ...]:
+        """The lines the offer's block holds, uncommented, when it is turned on."""
+        return self.sway + ((self.switch,) if self.process else ())
+
+
+@dataclasses.dataclass(frozen=True)
 class Manifest:
     name: str
     description: str = ""
@@ -324,9 +360,12 @@ class Manifest:
     asides: tuple[Aside, ...] = ()
     sway_vars: str = ""
     sway_theme: str = ""
+    sway_fx: str = ""
     gsettings: dict[str, dict[str, Any]] = dataclasses.field(default_factory=dict)
     sddm_theme: str = ""
     build_post: tuple[tuple[str, ...], ...] = ()
+    frame: Frame = Frame()
+    offers: tuple[Offer, ...] = ()
 
 
 def _typed(table: dict, key: str, kind: type, where: str, default: Any) -> Any:
@@ -450,6 +489,78 @@ def _parse_hooks(raw: Any, where: str) -> tuple[tuple[str, ...], ...]:
     return tuple(tuple(argv) for argv in raw)
 
 
+def _text_lines(table: dict, key: str, where: str) -> tuple[str, ...]:
+    """A list of one-line strings (absent: none)."""
+    value = table.get(key, [])
+    if not (isinstance(value, list) and all(isinstance(item, str) and "\n" not in item and "\r" not in item
+                                            for item in value)):
+        raise ToolError(f"{where}: '{key}' must be a list of one-line strings")
+    return tuple(value)
+
+
+def _parse_frame(raw: Any, where: str) -> Frame:
+    table = _table(raw, ("bar", "surfaces"), where)
+    bar = table.get("bar")
+    if bar is not None and not isinstance(bar, bool):
+        raise ToolError(f"{where}: 'bar' must be true or false")
+    surfaces = _text_lines(table, "surfaces", where) if "surfaces" in table else None
+    if surfaces is not None and not all(surfaces):
+        raise ToolError(f"{where}: 'surfaces' must not hold an empty name")
+    return Frame(bar, surfaces)
+
+
+def _parse_offer(row: Any, where: str) -> Offer:
+    """One [[offer]]; whether its `process` exists is checked on the merged manifest (see `check_offers`)."""
+    table = _table(row, ("name", "about", "note", "sway", "process", "bus_name"), where)
+    name = check_name(_typed(table, "name", str, where, ""), "offer name")
+    about = _typed(table, "about", str, where, "")
+    if not about.strip() or "\n" in about or "\r" in about:
+        raise ToolError(f"{where}: 'about' must be one line that says what the offer does")
+    sway = _text_lines(table, "sway", where)
+    if "sway" in table and not sway:
+        raise ToolError(f"{where}: 'sway' must not be empty")
+    bad = [line for line in sway if not line.strip() or line[0].isspace() or line.startswith("#")]
+    if bad:
+        raise ToolError(f"{where}: each 'sway' line must be a sway command, not blank or a comment: {bad[0]!r}")
+    process = _typed(table, "process", str, where, "")
+    if process:
+        check_name(process, "process name")
+    bus_name = _typed(table, "bus_name", str, where, "")
+    if bus_name and not BUS_NAME_RE.fullmatch(bus_name):
+        raise ToolError(f"{where}: 'bus_name' '{bus_name}' is not a well-known bus name (such as org.freedesktop.Notifications)")
+    if bus_name and not process:
+        raise ToolError(f"{where}: 'bus_name' needs 'process', the process that must own the name")
+    if not sway and not process:
+        raise ToolError(f"{where}: an offer needs 'sway' lines, a 'process', or both")
+    return Offer(name, about, _text_lines(table, "note", where), sway, process, bus_name)
+
+
+def _parse_offers(raw: dict, where: str) -> tuple[Offer, ...]:
+    offers = tuple(_parse_offer(row, f"{where} offer[{index}]")
+                   for index, row in enumerate(_typed(raw, "offer", list, where, [])))
+    names = [offer.name for offer in offers]
+    twice = sorted({name for name in names if names.count(name) > 1})
+    if twice:
+        raise ToolError(f"{where}: offer(s) declared more than once: {', '.join(twice)}")
+    return offers
+
+
+def check_offers(theme: "Theme") -> None:
+    """Each offer's `process` must be a [[process]] of the merged manifest, and no two offers may name the same one."""
+    processes = {proc.name for proc in theme.manifest.processes}
+    claimed: dict[str, str] = {}
+    for offer in theme.manifest.offers:
+        if not offer.process:
+            continue
+        if offer.process not in processes:
+            raise ToolError(f"theme '{theme.qualified}': offer '{offer.name}' names process '{offer.process}', "
+                            "which is not a [[process]] of the theme")
+        if offer.process in claimed:
+            raise ToolError(f"theme '{theme.qualified}': offers '{claimed[offer.process]}' and '{offer.name}' "
+                            f"both name process '{offer.process}'")
+        claimed[offer.process] = offer.name
+
+
 def _parse_extends(raw: dict, where: str) -> str:
     extends = _typed(raw, "extends", str, where, "")
     if "/" in extends:
@@ -465,11 +576,11 @@ def parse_manifest(ctx: Context, theme_dir: Path) -> Manifest:
         raise ToolError(f"{path}: {err}") from None
     where = str(path)
     _reject_unknown(raw, ("schema", "name", "description", "extends", "requires", "optional", "process",
-                          "link", "copy", "aside", "sway", "gsettings", "system", "build"), where)
+                          "link", "copy", "aside", "sway", "gsettings", "system", "build", "frame", "offer"), where)
     if raw.get("schema") != SCHEMA:
         raise ToolError(f"{where}: unsupported schema {raw.get('schema')!r} (expected {SCHEMA})")
     sway = _typed(raw, "sway", dict, where, {})
-    _reject_unknown(sway, ("vars", "theme"), f"{where} [sway]")
+    _reject_unknown(sway, ("vars", "theme", "fx"), f"{where} [sway]")
     system = _typed(raw, "system", dict, where, {})
     _reject_unknown(system, ("sddm_theme",), f"{where} [system]")
     build = _typed(raw, "build", dict, where, {})
@@ -487,9 +598,12 @@ def parse_manifest(ctx: Context, theme_dir: Path) -> Manifest:
         asides=_parse_asides(ctx, raw.get("aside", []), f"{where} aside"),
         sway_vars=_typed(sway, "vars", str, where, ""),
         sway_theme=_typed(sway, "theme", str, where, ""),
+        sway_fx=_typed(sway, "fx", str, where, ""),
         gsettings=_parse_gsettings(raw.get("gsettings", {}), f"{where} gsettings"),
         sddm_theme=check_name(sddm, "sddm_theme") if sddm else "",
         build_post=_parse_hooks(build.get("post", []), f"{where} [build]"),
+        frame=_parse_frame(raw.get("frame", {}), f"{where} [frame]"),
+        offers=_parse_offers(raw, where),
     )
 
 
@@ -500,7 +614,8 @@ def _merge_by(parent: Iterable, child: Iterable, key: Callable) -> tuple:
 
 
 def merge_manifests(parent: Manifest, child: Manifest) -> Manifest:
-    """Child wins on conflict; lists merge by identity (requirement name, process name, destination, path)."""
+    """Child wins on conflict; lists merge by identity (requirement, process, and offer name, destination,
+    path); [frame] merges key by key."""
     gsettings = {schema: dict(keys) for schema, keys in parent.gsettings.items()}
     for schema, keys in child.gsettings.items():
         gsettings.setdefault(schema, {}).update(keys)
@@ -514,9 +629,13 @@ def merge_manifests(parent: Manifest, child: Manifest) -> Manifest:
         asides=_merge_by(parent.asides, child.asides, lambda a: a.path),
         sway_vars=child.sway_vars or parent.sway_vars,
         sway_theme=child.sway_theme or parent.sway_theme,
+        sway_fx=child.sway_fx or parent.sway_fx,
         gsettings=gsettings,
         sddm_theme=child.sddm_theme or parent.sddm_theme,
         build_post=child.build_post or parent.build_post,
+        frame=Frame(parent.frame.bar if child.frame.bar is None else child.frame.bar,
+                    parent.frame.surfaces if child.frame.surfaces is None else child.frame.surfaces),
+        offers=_merge_by(parent.offers, child.offers, lambda o: o.name),
     )
 
 
@@ -631,7 +750,9 @@ def find_theme(ctx: Context, ref: str) -> tuple[str, str]:
 
 
 def load_theme(ctx: Context, ref: str) -> Theme:
-    return _load(ctx, *find_theme(ctx, ref), ())
+    theme = _load(ctx, *find_theme(ctx, ref), ())
+    check_offers(theme)
+    return theme
 
 
 def _load(ctx: Context, set_name: str, name: str, seen: tuple[str, ...]) -> Theme:
