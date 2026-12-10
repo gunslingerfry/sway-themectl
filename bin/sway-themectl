@@ -39,7 +39,7 @@ except ModuleNotFoundError:  # Python older than 3.11
     sys.exit("sway-themectl: needs Python 3.11 or newer")
 
 PROG = "sway-themectl"
-VERSION = "0.2.1"
+VERSION = "0.3.0"
 SCHEMA = 1
 STEPS = ("link", "copy", "sway", "processes", "gsettings", "system")
 SDDM_DROPIN = f"/etc/sddm.conf.d/zz-{PROG}.conf"

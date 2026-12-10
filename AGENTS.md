@@ -32,4 +32,5 @@ It takes about a minute. Each test runs the real script in a new temporary home 
 - The ledger (`~/.local/state/sway-themectl/ledger.json`) is saved before each change it records. Keep that order: it is what lets a killed apply be rolled back.
 - A dry run writes nothing at all, not even a directory.
 - The version is `VERSION` near the top of the script, and `docs/commands.md` quotes it.
+- A release raises `VERSION` in the commit that is tagged, and the tag is `v` plus that number (see `docs/development.md`).
 - Links between `README.md` and `docs/` are relative, so that they also work on a mirror.

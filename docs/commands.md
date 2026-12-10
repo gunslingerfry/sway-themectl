@@ -41,7 +41,7 @@ On a machine with no `~/.config/themes` yet, the first command you run makes tha
 - `rollback` takes the tool off. See [Rollback](how-it-works.md#rollback).
 - `new <theme>` creates a small skeleton theme. Name it as `<set>/<theme>` unless there is only one set. With `--from <theme>`, it copies an existing theme's own directory instead, and renames it. With `--from` and a bare name, the new theme goes into the same set as the one it copies.
 - `build <theme>` renders the set's templates with the theme's tokens into `<theme>/generated/`, and runs the build hooks. `apply` builds by itself, so you need this only to look at the result first.
-- `--version` prints the tool's name and version, such as `sway-themectl 0.2.1`.
+- `--version` prints the tool's name and version, such as `sway-themectl 0.3.0`.
 - `pick` shows the themes in a menu and applies the one you choose. The menu is `rofi -dmenu -p Theme`, unless `SWAY_THEMECTL_MENU` names another command. The menu command reads the theme names on its standard input and prints the choice. You can bind it to a key, for example `bindsym $mod+Shift+t exec sway-themectl pick`.
 
 The exit status is 0 on success, 1 on an error, 2 on a usage error, and 130 when you interrupt it. An error's first line starts with `sway-themectl: error:`. A failed `apply` prints what it undid after that line, and a sway configuration that `sway -C` rejects prints sway's own messages.
