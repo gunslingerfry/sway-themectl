@@ -198,6 +198,19 @@ class ExampleSetTests(ToolCase):
         self.ctl("rollback", "--yes")
         self.assertEqual(self.home_state(), before)
 
+    def test_setup_holds_the_example_offer_off_until_it_is_turned_on(self):
+        (self.home / ".config/sway/config.d").mkdir()
+        (self.home / ".config/sway/config").write_text("set $mod Mod4\ninclude ~/.config/sway/config.d/*\n")
+        before = self.home_state()
+        sway_file = self.home / ".config/sway/config.d/zz-sway-themectl.conf"
+        self.ctl("setup", "dawn", "--no-apply")
+        self.assertIn("# --- pick-key: Choose a theme from a menu with $mod+Shift+t.\n#bindsym ", sway_file.read_text())
+        self.ctl("setup", "dusk", "--on", "pick-key")          # dusk has it from dawn
+        self.assertIn("\nbindsym --no-warn $mod+Shift+t exec sway-themectl pick\n", sway_file.read_text())
+        self.assertEqual(self.ctl("current").stdout.strip(), "starter/dusk")
+        self.ctl("uninstall", "--yes")
+        self.assertEqual(self.home_state(), before)
+
 
 if __name__ == "__main__":
     unittest.main()

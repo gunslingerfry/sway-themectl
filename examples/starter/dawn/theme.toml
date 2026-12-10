@@ -22,6 +22,12 @@ hint = "install mako to get themed notifications"
 vars = "sway/vars.conf"
 theme = "sway/theme.conf"
 
+# Offered, not imposed: the file `sway-themectl setup` writes holds it commented out until you turn it on.
+[[offer]]
+name = "pick-key"
+about = "Choose a theme from a menu with $mod+Shift+t."
+sway = ["bindsym --no-warn $mod+Shift+t exec sway-themectl pick"]
+
 # GTK rewrites settings.ini when you change settings in a GUI, so it is a copy, not a link.
 [[copy]]
 src = "generated/gtk-settings.ini"

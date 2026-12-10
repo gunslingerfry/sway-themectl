@@ -14,9 +14,9 @@ mkdir -p ~/.config/themes && cp -r examples/starter ~/.config/themes/   # a smal
 
 sway-themectl list                 # starter/dawn and starter/dusk
 sway-themectl check dawn           # what the theme needs, and what this machine has
-sway-themectl include dawn         # hook it into sway from a file of the tool's own
-sway-themectl apply dawn           # switch to it
-sway-themectl rollback             # take everything off again
+sway-themectl setup dawn           # hook it into sway from a file of the tool's own, and switch to it
+sway-themectl apply dusk           # switch to another
+sway-themectl uninstall            # take everything off again
 ```
 
 It needs Linux, Python 3.11 or newer, and sway. It comes with no themes but that example set; [lcars](https://gitlab.com/slop-machine/sway-themectl/lcars) is a full one. For a set that names its packages, `sway-themectl packages <theme>` prints what to install.

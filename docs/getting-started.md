@@ -31,7 +31,17 @@ sway-themectl never edits your own configuration. Your configuration reads the a
 
 ### sway
 
-A theme's `[sway]` table names two files. `vars` defines variables, and `theme` sets the look. Include `vars` near the top of your sway configuration and `theme` near the end:
+```sh
+sway-themectl setup dawn
+```
+
+`setup` writes one file of the tool's own, `~/.config/sway/config.d/zz-sway-themectl.conf`, and switches to the theme. sway reads the file last, so what it says wins. It includes the theme's sway files through `active`, starts the theme's programs, hides sway's own bar when the theme draws its own, and ends with what the theme offers, such as a launcher key, each turned off. Turn an offer on by removing the `#` from its lines, or by answering yes when `setup` asks. A switch rewrites the file and keeps what you turned on. `sway-themectl setup --remove` deletes it.
+
+Your configuration has to take that directory in, as many do with a last line like `include ~/.config/sway/config.d/*`. When it does not, or when it already names a file under `~/.config/themes/active/`, `setup` writes nothing and says what to do. A line of your own above that `include` cannot use the theme's variables; if yours does, add the lines by hand instead.
+
+If you have no `~/.config/sway/config` yet, sway is running from `/etc/sway/config`. Copy that file to `~/.config/sway/config` first: a configuration with only the theme's lines in it would leave you no key bindings.
+
+**By hand.** A theme's `[sway]` table names two files. `vars` defines variables, and `theme` sets the look. Include `vars` near the top of your sway configuration and `theme` near the end:
 
 ```
 # ~/.config/sway/config
@@ -43,17 +53,7 @@ include ~/.config/themes/active/sway/theme.conf
 exec sway-themectl start
 ```
 
-If you have no `~/.config/sway/config` yet, sway is running from `/etc/sway/config`. Copy that file to `~/.config/sway/config` first and add the lines to the copy: a file with only these lines in it would leave you no key bindings.
-
 Write the paths with `~` or `$HOME`. Before a switch, the tool copies `~/.config/sway` into a temporary home directory whose `active` already points at the new theme, and runs `sway -C` there. A path written out in full would make that check read the old theme. When a theme has a `[sway]` table and no file under `~/.config/sway` mentions `themes/active/`, `apply` warns that sway will not follow the theme.
-
-**Or let the tool write them.** If your configuration already includes a directory of your own, as many do with a last line like `include ~/.config/sway/config.d/*`, this puts the three lines in a file there and leaves your configuration as it is:
-
-```sh
-sway-themectl include dawn
-```
-
-The file is `~/.config/sway/config.d/sway-themectl.conf`. `rollback` removes it, and so does `sway-themectl include --remove`. Know what it cannot do for you: both includes then come at the place where your configuration takes the directory in, so a line of your own above that place cannot use the theme's variables. If yours does, add the two lines by hand instead. `include` writes nothing when the directory is missing, when your configuration does not include it, or when your configuration already names a file under `~/.config/themes/active/`; in each case it says what to do.
 
 The `exec sway-themectl start` line starts the active theme's programs each time sway starts. Nothing else starts them at login. sway runs the line with the `PATH` your session began with, which may lack `~/.local/bin` even when your shell has it. If nothing starts at login, write the full path: `exec ~/.local/bin/sway-themectl start`.
 
@@ -116,7 +116,7 @@ sudo pacman -S --needed $(sway-themectl packages dawn arch)
 
 Name the repository as the theme does (`arch`, `aur`, `debian`, and so on), or name none and the tool reads `/etc/os-release`. A requirement that the named repositories do not carry is told on standard error, with the repositories that do.
 
-Add the include lines from the sway section above to your sway configuration, or run `sway-themectl include dawn`. Then build the theme, see what a switch would do, and do it:
+Hook the set into sway with `sway-themectl setup dawn --no-apply`, or add the lines by hand. `setup` asks whether to turn on dawn's one offer, a key for `pick`. Then build the theme, see what a switch would do, and do it:
 
 ```sh
 sway-themectl build dawn
@@ -140,8 +140,8 @@ sway-themectl apply dusk
 To take it all off again:
 
 ```sh
-sway-themectl rollback --dry-run
-sway-themectl rollback
+sway-themectl uninstall --dry-run
+sway-themectl uninstall
 ```
 
-Then remove the include lines from your sway configuration, if you added them by hand. A file that `include` wrote is gone with the rollback.
+Then remove the include lines from your sway configuration, if you added them by hand. The file that `setup` wrote is gone with the rest.

@@ -28,6 +28,17 @@ note = "why it cannot stay"
 [sway]
 vars = "sway/vars.conf"          # the files your sway configuration includes
 theme = "sway/theme.conf"
+fx = "sway/fx.conf"              # lines only the swayfx compositor understands
+
+[frame]
+bar = true                       # the theme draws its own bar
+surfaces = ["dawn-*"]            # names of its own layer surfaces
+
+[[offer]]                        # something the person turns on, or not
+name = "launcher"
+about = "Open the theme's launcher with a key."
+note = ["Your own launcher keeps its key unless you choose the same one here."]
+sway = ["bindsym --no-warn $mod+d exec ~/.config/themes/active/bin/launch.sh"]
 
 [[link]]
 src = "generated/mako.conf"      # a path inside the theme
@@ -55,7 +66,9 @@ sddm_theme = "dawn"              # the login screen theme
 post = [["rsvg-convert", "-o", "generated/wallpaper.png", "generated/wallpaper.svg"]]
 ```
 
-- `[sway]`: `vars` and `theme` are paths inside the theme, and `apply` checks that they exist. The tool does not copy them anywhere. Your sway configuration includes them through `active`.
+- `[sway]`: `vars` and `theme` are paths inside the theme, and `apply` checks that they exist. The tool does not copy them anywhere. Your sway configuration includes them through `active`. `fx` is included only when the compositor is swayfx, and only by the file `setup` writes.
+- `[frame]`: `bar = true` says the theme draws its own bar, so the file `setup` writes hides sway's own. `surfaces` are shell patterns that name the theme's own layer surfaces; any other bar along a screen edge gets a warning. See [The theme's sway file](how-it-works.md#the-themes-sway-file).
+- `[[offer]]` is something the theme offers and the person turns on: `sway` lines, a `process`, or both. `name` follows the rules of other names, `about` is one line that says what it does, and `note` holds more comment lines. The file `setup` writes holds each offer commented out. `process` names a `[[process]]` that then runs only while the offer is on. `bus_name`, which needs `process`, is the session bus name that process must own, such as `org.freedesktop.Notifications`; the file then lists what else on the machine claims it.
 - `[[link]]` makes `dest` a symlink into the theme. `[[copy]]` makes `dest` a copy of the file `src`. `src` is relative to the theme and may not leave it. `dest` starts with `~/` or `/`, and must be inside your home directory.
 - `[[aside]]` names a file or a directory in your home directory that the theme cannot work beside, such as a file that makes a program ignore the configuration the theme links next to it. `apply` renames it to `<path>.bak`, exactly as it makes room at a destination, and `rollback` renames it back. So does an apply of a theme that does not name it. `note` says why. `check` shows whether it is in the way.
 - `[[process]]` is a program the theme runs while it is active:
@@ -94,7 +107,7 @@ The paths start with `~` when they are inside your home directory. Use them to o
 
 These four always win over a token of the same name.
 
-Each build also writes `generated/theme.json`. It holds the merged tokens, plus `"name"`. A program that reads JSON can use it directly, and nested or optional tokens reach it without a template. It has no notice, because JSON has no comments.
+Each build also writes `generated/theme.json`. It holds the merged tokens, plus `"name"`, and, for a theme with offers, `"offers"`: whether each is on. A program that reads JSON can use it directly, and nested or optional tokens reach it without a template. It has no notice, because JSON has no comments.
 
 `apply` builds the theme first whenever the theme, or a theme it extends, has a `tokens.json`. The output depends only on the inputs, so a rebuild changes nothing when nothing changed. If the build fails, the apply stops before anything outside `generated/` changes. With `--dry-run`, the templates are rendered in memory only, and the hooks do not run.
 
@@ -106,7 +119,7 @@ Each build also writes `generated/theme.json`. It holds the merged tokens, plus 
 
 `extends = "<theme>"` names a theme in the same set. The child uses the parent's files wherever it has none of its own. A child can have children of its own.
 
-Manifests merge like this. The child wins any conflict. Requirements merge by name, processes by name, and links and copies by destination. gsettings keys merge one by one. `description`, the `[sway]` paths, and `sddm_theme` come from the child when it sets them. `[build] post` comes from the child when it has any hooks, and from the parent otherwise.
+Manifests merge like this. The child wins any conflict. Requirements merge by name, processes by name, and links and copies by destination. gsettings keys merge one by one. Offers merge by name, and `[frame]` key by key. `description`, the `[sway]` paths, and `sddm_theme` come from the child when it sets them. `[build] post` comes from the child when it has any hooks, and from the parent otherwise.
 
 Tokens merge too. Nested objects merge key by key, and any other value is replaced.
 

@@ -8,7 +8,7 @@ sway-themectl is one Python script, `bin/sway-themectl`. It needs Python 3.11 or
 python3 -I -m unittest discover -s tests
 ```
 
-It takes about a minute. Each test runs the real script in a new temporary home directory, with stand-in scripts for sway, swaymsg, gsettings, rofi, and sudo, so nothing reaches the desktop or the real home directory. `tests/fixture.py` is where that is set up.
+It takes about a minute. Each test runs the real script in a new temporary home directory, with stand-in scripts for sway, swaymsg, swaynag, busctl, systemctl, gsettings, rofi, and sudo, so nothing reaches the desktop or the real home directory. `tests/fixture.py` is where that is set up.
 
 ## What not to do
 

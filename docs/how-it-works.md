@@ -16,7 +16,7 @@ sway-themectl does these things:
 
 It does not do these things:
 
-- It does not edit your sway configuration. You add two include lines and a start line once, by hand, or `sway-themectl include` writes the three to a file of its own that your configuration already takes in. See [Hooking a theme into your configuration](getting-started.md#hooking-a-theme-into-your-configuration).
+- It does not edit your sway configuration. You add two include lines and a start line once, by hand, or `sway-themectl setup` writes a file of its own that your configuration already takes in. See [The theme's sway file](#the-themes-sway-file).
 - It does not install packages. A theme lists the programs it needs, and the tool tells you which are missing and, where the theme says, which packages provide them.
 - It never runs anything as root. For the login screen it prints the commands, and you run them.
 - It does not come with themes. `examples/starter` is a small example set to learn from.
@@ -43,6 +43,8 @@ It does not do these things:
     ledger.json                    what the tool wrote, and what was there before
     journal.log                    one line per action, with a UTC time stamp
     current                        the active theme's name, written again at each switch
+    offers.json                    the offers that are on in the theme's sway file, with their lines
+    warned.json                    the warnings `start` has shown in this login
     lock                           keeps two runs from overlapping
     view/<set>/<theme>/            merged views (see [Inheritance and the overlay](writing-a-theme.md#inheritance-and-the-overlay))
     process-logs/<name>.log        the output of each theme process
@@ -67,12 +69,12 @@ These paths are fixed. The tool does not read `XDG_CONFIG_HOME` or `XDG_STATE_HO
 1. **Preflight.** It checks the hard requirements and builds the theme. It checks that every source file exists, that each `[[copy]]` source is a file, and that nothing on the way to a destination is a file where a directory has to be. It checks that the theme's view holds nothing the overlay cannot take (see [Inheritance and the overlay](writing-a-theme.md#inheritance-and-the-overlay)). Then it runs `sway -C` against a temporary copy of your sway configuration whose `active` already points at the new theme. sway exits with status 0 for some errors in included files, so any `[ERROR]` line also fails the check. When `~/.config/sway/config` does not exist, or `sway` is not on your `PATH`, the check is skipped with a warning. If anything fails here, nothing outside the theme's `generated/` has changed.
 2. **link** first renames aside what each `[[aside]]` names, if it is there, and puts back what an earlier theme's `[[aside]]` moved that this theme does not name. Then it puts each `[[link]]` in place. A link that an earlier apply made, and that the new theme does not declare, is removed if it still points where the tool pointed it. If that link had replaced something of yours, your original is renamed back from `<dest>.bak` at once, and the ledger forgets the destination.
 3. **copy** puts each `[[copy]]` in place. A copy that the new theme does not declare stays where it is until `rollback`.
-4. **sway** rewrites the file that `include` wrote, if there is one and the new theme's `[sway]` files have other names. Then it points `active` at the new theme and runs `swaymsg reload`. The reload happens only when `SWAYSOCK` is set, which it is inside sway, and `--no-reload` was not given.
-5. **processes** stops the old theme's processes that the new theme does not declare, or declares with a different `start` command. Then it starts the new theme's processes that are not running, and waits up to 3 seconds for each one to come alive.
+4. **sway** rewrites [the theme's sway file](#the-themes-sway-file) for the new theme, if there is one, and prints the bars it hides and each offer, on or off. Then it points `active` at the new theme and runs `swaymsg reload`. The reload happens only when `SWAYSOCK` is set, which it is inside sway, and `--no-reload` was not given.
+5. **processes** stops the old theme's processes that the new theme does not declare, or declares with a different `start` command. Then it starts the new theme's processes that are not running, except one held back by an offer that is off, and waits up to 3 seconds for each one to come alive.
 6. **gsettings** sets each key. Without `gsettings` on your `PATH`, the step is skipped, and the apply says so in one line. A theme that declares a requirement named `gsettings` uses that requirement's check instead.
 7. **system** prints the login screen commands. It runs only with `--system`.
 
-Last, it runs `reload` for each process that was running already and was left running.
+Last, it runs `reload` for each process that was running already and was left running, and prints each other bar sway shows (see below).
 
 If a step fails after `active` has moved, the tool points `active` back at the old theme, reloads sway, and restores the old theme's processes. The files it already linked or copied stay, and the message tells you to apply the old theme again to rewrite them. Ctrl-C does the same, and the exit status is 130.
 
@@ -91,12 +93,26 @@ Before the gsettings step first changes a key, the ledger records the key's old 
 
 The tool saves the ledger before each change it makes. So if an apply is killed part way, with `kill` for example, the ledger still knows everything that apply wrote, and the next apply or `rollback` treats it as the tool's.
 
+## The theme's sway file
+
+`setup` writes `~/.config/sway/config.d/zz-sway-themectl.conf`. It is the tool's own, so there is nothing to back up: undoing it is deleting it. It holds, in order:
+
+1. A header that says what it is.
+2. An `include` line for each `[sway]` file of the theme, through `active`. The `fx` file is included only when `sway --version` says swayfx.
+3. The line that starts the theme's programs.
+4. For a theme with `[frame] bar = true`, `bar <id> mode invisible` for each bar sway reports. Without a running sway, these lines stay as they were.
+5. A block per offer, from its `# --- <name>:` line to the next: what it does, then its lines, commented out. An offer with a process also gets `#set $sway_themectl_<name> on`, which only records the choice. An offer with a bus name gets a comment for each D-Bus service file here that claims the name, with the `systemctl --user mask --now <unit>` line that stops it. The tool never runs that line.
+
+An offer is on when a line of its block is not a comment. A rewrite keeps an offer that is on as you left it, and writes one that is off fresh. `offers.json` keeps the ones that are on, so that an offer one theme lacks comes back with a theme that has it. A line outside the blocks that the tool does not write stops the rewrite until `setup --force` drops it. A process an offer names runs only while the offer is on; without this file every process runs, as before. `generated/theme.json` says which offers are on. The file that `include` wrote before 0.3.0, `config.d/sway-themectl.conf`, is removed when `setup` writes this one, if it is still as written.
+
+Another bar is a layer surface on the top or bottom layer that the theme's `[frame] surfaces` do not name, along a screen edge: at least half the edge long, at most 15% of the screen thick, and touching it. For a theme that draws its own bar, `apply` names each one, and `start` shows a `swaynag` warning for it, a few seconds after it starts the processes and again some twenty seconds later, once per login. `start` also warns when a program other than the offer's process owns the bus name of an offer that is on. Nothing is stopped.
+
 ## Rollback
 
 `sway-themectl rollback` takes the tool off:
 
 1. It stops the active theme's processes.
-2. It removes each link and copied file in the ledger, and the file that `include` wrote, but only where it is still what the tool wrote: a link that still points where the tool pointed it, or a file whose content still matches. Anything else stays in place, and the tool says so.
+2. It removes each link and copied file in the ledger, and the theme's sway file, but only where it is still what the tool wrote (the sway file may also hold the offers you turned on): a link that still points where the tool pointed it, or a file whose content still matches. Anything else stays in place, and the tool says so.
 3. It removes the directories it created to hold destinations, if they are now empty.
 4. For each destination whose original the ledger recorded, and each thing an `[[aside]]` moved, it renames the backup back to `<dest>`. If something is still at `<dest>`, the backup stays where it is, and the tool says so.
 5. It sets each recorded gsettings key back to its old value. If that fails, it prints the command to run by hand.
@@ -128,5 +144,7 @@ The first command appears only when the theme ships the directory, and `/usr/sha
 - `HOME` is where everything lives: the tool finds `~/.config/themes`, `~/.config/sway-themectl`, and `~/.local/state/sway-themectl` under it, and ignores `XDG_CONFIG_HOME` and `XDG_STATE_HOME`.
 - `SWAY_THEMECTL_MENU` is the menu command for `pick`, split like a shell command line. The default is `rofi -dmenu -p Theme`.
 - `SWAY_THEMECTL_SYSTEM_ROOT` is the directory the tool treats as `/` when it reads `/etc/sddm.conf`, `/etc/sddm.conf.d/`, and `/usr/share/sddm/themes/`. The default is `/`. The tests use it.
-- `SWAYSOCK` is set by sway. Without it, `apply` does not reload sway.
+- `SWAYSOCK` is set by sway. Without it, `apply` does not reload sway, and nothing asks sway about its bars.
+- `XDG_DATA_HOME` is where the tool looks for your own D-Bus service files, under `dbus-1/services`. The default is `~/.local/share`.
+- `SWAY_THEMECTL_CHECK_DELAYS` replaces the seconds `start` waits before its two looks for other bars, as in `3,20`. The tests use it.
 - `THEME_DIR` is set by the tool for the commands a theme runs.
