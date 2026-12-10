@@ -1,9 +1,10 @@
-"""[frame] and [[offer]] in the manifest: parsing, errors, and merging over `extends`."""
+"""[frame] and [[offer]] in the manifest, the processes offers hold back, and `offers` in theme.json."""
 
+import json
 import textwrap
 import unittest
 
-from fixture import ToolCase
+from fixture import SET, SwayFileCase, ToolCase
 
 LAUNCHER = '''
 [[offer]]
@@ -91,6 +92,54 @@ process = "dummy-a"
         self.ctl("check", "gamma")
         manifest.write_text(manifest.read_text().replace('fx = ', 'effects = '))
         self.assertIn("[sway]: unknown key(s): effects", self.ctl("check", "gamma", expect=1).stderr)
+
+
+class OfferedProcessTests(SwayFileCase):
+    def offers_json(self):
+        return json.loads((self.themes / SET / "gamma/generated/theme.json").read_text())["offers"]
+
+    def test_without_the_tools_file_every_process_starts_and_every_offer_counts_as_on(self):
+        self.gamma()
+        self.ctl("apply", "gamma")
+        self.assertEqual((len(self.pids("a")), len(self.pids("b"))), (1, 1))
+        self.assertEqual(self.offers_json(), {"launcher": True, "notifications": True})
+
+    def test_a_process_an_offer_names_runs_only_while_the_offer_is_on(self):
+        self.gamma()
+        result = self.ctl("setup", "gamma")
+        self.assertIn("skip process notify: offer notifications is off", result.stdout)
+        self.assertEqual((len(self.pids("a")), self.pids("b")), (1, set()))
+        self.assertEqual(self.offers_json(), {"launcher": False, "notifications": False})
+        self.assertIn("process notify: off (offer notifications is off)", self.ctl("status").stdout)
+        self.ctl("setup", "gamma", "--on", "notifications")
+        self.assertEqual(len(self.pids("b")), 1)
+        self.assertEqual(self.offers_json(), {"launcher": False, "notifications": True})
+        self.ctl("stop")
+        self.ctl("start")
+        self.assertEqual(len(self.pids("b")), 1)
+        self.target.write_text(self.text().replace("\nset $sway_themectl_notifications on", "\n#set $sway_themectl_notifications on"))
+        self.ctl("start")
+        self.assertIn("process notify: off (offer notifications is off), but alive", self.ctl("status").stdout)
+        self.ctl("apply", "gamma")             # the apply stops it
+        self.assertEqual(self.pids("b"), set())
+        self.ctl("stop")
+        self.ctl("start")
+        self.assertEqual(self.pids("b"), set())
+
+    def test_setup_without_apply_still_updates_theme_json(self):
+        self.gamma()
+        self.ctl("setup", "gamma")
+        self.ctl("setup", "gamma", "--no-apply", "--on", "launcher")
+        self.assertEqual(self.offers_json(), {"launcher": True, "notifications": False})
+
+    def test_a_theme_without_offers_gets_no_offers_key(self):
+        self.ctl("build", "alpha")
+        self.assertNotIn("offers", json.loads((self.themes / SET / "alpha/generated/theme.json").read_text()))
+
+    def test_templates_do_not_see_the_offers(self):
+        self.gamma()
+        self.write(self.themes / SET / "templates/offers.txt.tmpl", "$offers_launcher\n")
+        self.assertIn("offers_launcher", self.ctl("build", "gamma", expect=1).stderr)
 
 
 if __name__ == "__main__":

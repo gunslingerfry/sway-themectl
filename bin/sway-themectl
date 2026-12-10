@@ -1120,13 +1120,27 @@ class Ledger:
 # Processes, sway, gsettings, system helpers
 
 
-class Processes:
-    """Start, stop, alive checks, and reloads for one theme's [[process]] entries whose `needs` are met."""
+def offered_off(ctx: Context, theme: Theme) -> dict[str, str]:
+    """The processes held back because the offer that names each is off, as process name -> offer name."""
+    if not any(offer.process for offer in theme.manifest.offers):
+        return {}
+    states = offer_states(ctx, theme)
+    return {offer.process: offer.name for offer in theme.manifest.offers if offer.process and not states[offer.name]}
 
-    def __init__(self, ctx: Context, log: Log, theme: Theme, dry_run: bool = False, probe: Probe | None = None):
+
+class Processes:
+    """Start, stop, alive checks, and reloads for one theme's [[process]] entries whose `needs` are met.
+
+    With `gated`, a process an offer names is used only while that offer is on; without, as for
+    stopping, every process is.
+    """
+
+    def __init__(self, ctx: Context, log: Log, theme: Theme, dry_run: bool = False, probe: Probe | None = None,
+                 gated: bool = True):
         self.ctx, self.log, self.theme, self.dry_run = ctx, log, theme, dry_run
         self.probe = probe or Probe(ctx, theme)
-        self.usable = [proc for proc in theme.manifest.processes if self.probe.usable(proc)]
+        self.off = offered_off(ctx, theme) if gated else {}
+        self.usable = [proc for proc in theme.manifest.processes if self.probe.usable(proc) and proc.name not in self.off]
         self.env = {**os.environ, "THEME_DIR": str(theme.root(ctx))}
 
     def is_alive(self, proc: Process) -> bool:
@@ -1138,6 +1152,8 @@ class Processes:
         for proc in self.theme.manifest.processes:
             if not self.probe.usable(proc):
                 self.log.info("skip", f"skip process {proc.name}: needs {proc.needs}", name=proc.name, needs=proc.needs)
+            elif proc.name in self.off:
+                self.log.info("skip", f"skip process {proc.name}: offer {self.off[proc.name]} is off", name=proc.name)
             elif self.is_alive(proc):
                 self.log.info("process.keep", f"{proc.name}: already running", name=proc.name)
             else:
@@ -1231,14 +1247,15 @@ class Processes:
 
 def reconcile_processes(ctx: Context, log: Log, old: Theme | None, new: Theme, dry_run: bool = False,
                         probe: Probe | None = None) -> set[str]:
-    """Stop `old` processes that `new` lacks or starts differently, then start the `new` ones that are not alive.
+    """Stop `old` processes that `new` lacks, starts differently, or holds back for an offer that is off,
+    then start the `new` ones that are not alive.
 
     `probe`, when given, is `new`'s. Returns the names started.
     """
     runner = Processes(ctx, log, new, dry_run, probe)
     if old is not None:
         kept = {proc.name: proc.start for proc in runner.usable}
-        leaving = Processes(ctx, log, old, dry_run)
+        leaving = Processes(ctx, log, old, dry_run, gated=False)
         leaving.stop_all([proc for proc in leaving.usable if kept.get(proc.name) != proc.start])
     return runner.start_missing()
 
@@ -2282,7 +2299,7 @@ class Rollback:
     def stop_processes(self) -> None:
         theme = load_active(self.ctx, self.log)
         if theme is not None:
-            Processes(self.ctx, self.log, theme, self.dry).stop_all()
+            Processes(self.ctx, self.log, theme, self.dry, gated=False).stop_all()
 
     def remove_links(self) -> None:
         for key, target in sorted(self.ledger.links.items()):
@@ -2443,8 +2460,12 @@ def cmd_status(ctx: Context, args: argparse.Namespace) -> int:
     if theme is not None:
         runner = Processes(ctx, log, theme)
         for proc in theme.manifest.processes:
-            state = ("alive" if runner.is_alive(proc) else "NOT running") if runner.probe.usable(proc) \
-                else f"skipped (needs {proc.needs})"
+            if not runner.probe.usable(proc):
+                state = f"skipped (needs {proc.needs})"
+            elif proc.name in runner.off:
+                state = f"off (offer {runner.off[proc.name]} is off)" + (", but alive" if runner.is_alive(proc) else "")
+            else:
+                state = "alive" if runner.is_alive(proc) else "NOT running"
             print(f"  process {proc.name}: {state}")
         lines = [*runner.probe.report(), *aside_report(ctx, theme)]
         print("requirements:" + ("" if lines else " none"))
@@ -2687,12 +2708,12 @@ def cmd_apply(ctx: Context, args: argparse.Namespace) -> int:
     return run_apply(ctx, args.name, options)
 
 
-def _active_runner(ctx: Context) -> Processes:
+def _active_runner(ctx: Context, gated: bool = True) -> Processes:
     log = Log(ctx.journal_path)
     theme = load_active(ctx, log)
     if theme is None:
         raise ToolError("no active theme")
-    return Processes(ctx, log, theme)
+    return Processes(ctx, log, theme, gated=gated)
 
 
 def cmd_start(ctx: Context, args: argparse.Namespace) -> int:
@@ -2701,7 +2722,7 @@ def cmd_start(ctx: Context, args: argparse.Namespace) -> int:
 
 
 def cmd_stop(ctx: Context, args: argparse.Namespace) -> int:
-    _active_runner(ctx).stop_all()
+    _active_runner(ctx, gated=False).stop_all()
     return 0
 
 
@@ -2835,9 +2856,12 @@ def theme_json_path(theme: Theme) -> Path:
 
 
 def write_theme_json(ctx: Context, theme: Theme) -> Path:
-    """Write generated/theme.json: the merged tokens verbatim, so nested or optional keys reach consumers without a template."""
+    """Write generated/theme.json: the merged tokens verbatim, so nested or optional keys reach consumers
+    without a template, then the theme's name and, for a theme with offers, whether each is on (`offer_states`)."""
     out = theme_json_path(theme)
     data = {**merged_tokens(ctx, theme), "name": theme.name}   # after the merge: a parent's tokens may carry its own name
+    if theme.manifest.offers:
+        data["offers"] = offer_states(ctx, theme)               # for a frame; templates never see it
     write_atomic(out, json.dumps(data, indent=2) + "\n")
     return out
 
