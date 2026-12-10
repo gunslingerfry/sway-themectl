@@ -93,6 +93,13 @@ process = "dummy-a"
         manifest.write_text(manifest.read_text().replace('fx = ', 'effects = '))
         self.assertIn("[sway]: unknown key(s): effects", self.ctl("check", "gamma", expect=1).stderr)
 
+    def test_a_sway_file_name_with_a_space_is_refused(self):
+        theme = self.make_theme("gamma")
+        manifest = theme / "theme.toml"
+        manifest.write_text(manifest.read_text().replace('vars = "sway/vars.conf"', 'vars = "sway/my vars.conf"'))
+        self.assertIn("[sway] vars = 'sway/my vars.conf': a file name with a space cannot be included from sway",
+                      self.ctl("check", "gamma", expect=1).stderr)
+
 
 class OfferedProcessTests(SwayFileCase):
     def offers_json(self):

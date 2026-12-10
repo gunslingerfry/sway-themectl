@@ -182,9 +182,13 @@ class SetupFlagTests(SwayFileCase):
         self.assertIn("[dry-run] offer launcher: on\n", result.stdout)
         self.assertIn("would point active -> demo/gamma", result.stdout)     # the apply's dry run
 
-    def test_include_is_setup_under_its_old_name(self):
-        self.ctl("include", "gamma", "--no-apply", "--on", "launcher")
+    def test_include_writes_the_file_only_as_it_did_before_setup_existed(self):
+        result = self.ctl_tty("include", "gamma", "--on", "launcher", answers="y\ny\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("[y/N]", result.stdout)                             # nothing asked, even on a terminal
         self.assertIn(LAUNCHER_ON, self.text())
+        self.assertIn("#set $sway_themectl_notifications on", self.text())  # so the other offer stays off
+        self.assertFalse(os.path.lexists(self.themes / "active"))            # and nothing applied
         self.ctl("include", "--remove")
         self.assertFalse(self.target.exists())
 
@@ -233,6 +237,22 @@ class KeepingTests(SwayFileCase):
         self.assertEqual(self.text(), text)
 
 
+    def test_a_line_shaped_like_the_tools_own_but_not_its_own_is_the_persons(self):
+        self.gamma()
+        self.bars("bar-0")
+        self.ctl("setup", "gamma", "--no-apply", SWAYSOCK="sandbox")
+        text = self.text()
+        for mine in ("exec mything start", "bar mine mode invisible"):
+            with self.subTest(mine=mine):
+                self.target.write_text(text.replace(f"exec {TOOL} start\n", f"{mine}\nexec {TOOL} start\n"))
+                result = self.ctl("setup", "gamma", "--no-apply", expect=1, SWAYSOCK="sandbox")
+                self.assertIn(f"\n  {mine}\n", result.stderr)
+                self.assertIn(mine, self.text())
+        self.target.write_text(text)
+        self.assertEqual(self.ctl("setup", "gamma", "--no-apply", SWAYSOCK="sandbox").returncode, 0)
+        self.assertEqual(self.text(), text)                                  # its own bar line, under its title, is its own
+
+
 class OldFileTests(SwayFileCase):
     OLD_TEXT = "# Written by `sway-themectl include`.\n" + LOOK + "exec sway-themectl start\n"
 
@@ -261,6 +281,9 @@ class OldFileTests(SwayFileCase):
         self.assertIn(f"{OLD} has changed since sway-themectl wrote it; it is left in place", result.stderr)
         self.assertTrue(self.target.exists())
         self.assertTrue(self.old.read_text().endswith("# mine\n"))
+        # Once the new file is there, the old one no longer stands in the way of changing an offer.
+        result = self.ctl("setup", "alpha", "--no-apply")
+        self.assertIn(f"{OLD} has changed since sway-themectl wrote it; it is left in place", result.stderr)
 
     def test_apply_still_keeps_an_old_file_up_to_date(self):
         self.old_file()

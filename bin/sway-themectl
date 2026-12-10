@@ -589,6 +589,14 @@ def _parse_extends(raw: dict, where: str) -> str:
     return check_name(extends, "'extends' theme name") if extends else ""
 
 
+def _sway_file(sway: dict, key: str, where: str) -> str:
+    """A [sway] file name. It is written into an include line as it stands, so it holds no space."""
+    name = _typed(sway, key, str, where, "")
+    if any(char.isspace() for char in name):
+        raise ToolError(f"{where} [sway] {key} = {name!r}: a file name with a space cannot be included from sway")
+    return name
+
+
 def parse_manifest(ctx: Context, theme_dir: Path) -> Manifest:
     path = theme_dir / "theme.toml"
     try:
@@ -617,9 +625,9 @@ def parse_manifest(ctx: Context, theme_dir: Path) -> Manifest:
         links=_parse_entries(ctx, raw.get("link", []), f"{where} link"),
         copies=_parse_entries(ctx, raw.get("copy", []), f"{where} copy"),
         asides=_parse_asides(ctx, raw.get("aside", []), f"{where} aside"),
-        sway_vars=_typed(sway, "vars", str, where, ""),
-        sway_theme=_typed(sway, "theme", str, where, ""),
-        sway_fx=_typed(sway, "fx", str, where, ""),
+        sway_vars=_sway_file(sway, "vars", where),
+        sway_theme=_sway_file(sway, "theme", where),
+        sway_fx=_sway_file(sway, "fx", where),
         gsettings=_parse_gsettings(raw.get("gsettings", {}), f"{where} gsettings"),
         sddm_theme=check_name(sddm, "sddm_theme") if sddm else "",
         build_post=_parse_hooks(build.get("post", []), f"{where} [build]"),
@@ -1466,6 +1474,7 @@ OFFER_RE = re.compile(r"# --- ([A-Za-z0-9][A-Za-z0-9_.-]*):(?: |\Z)")
 BAR_LINE_RE = re.compile(r"bar (\S+) mode invisible\Z")
 BAR_ID_RE = re.compile(r"[A-Za-z0-9_.:@+-]+\Z")
 LOOK_LINE_RE = re.compile(rf"include ~/\.config/themes/{ACTIVE}/\S+\Z")
+START_LINE_RE = re.compile(rf'exec (?:"[^"]*{re.escape(PROG)}"|\S*{re.escape(PROG)}) start\Z')
 DBUS_SERVICE_DIRS = ("/usr/share/dbus-1/services", "/usr/local/share/dbus-1/services")
 
 
@@ -1498,9 +1507,13 @@ def block_is_on(lines: Iterable[str]) -> bool:
     return any(not _is_comment(line) for line in lines)
 
 
-def parse_sway_file(text: str) -> SwayFileRead:
+def parse_sway_file(text: str, start_line: str = "") -> SwayFileRead:
     """Read the file the way `sway_file_text` writes it: lines the tool writes, then one block per
-    offer, from its `# --- <name>:` line to the next such line or the end of the file."""
+    offer, from its `# --- <name>:` line to the next such line or the end of the file.
+
+    Before the first block only these are the tool's own: the header, an include through `active`,
+    `start_line` or any line that starts this tool, and, under the bars title, the lines that hide a
+    bar. Every other line there is the person's, and stray."""
     prelude: list[str] = []
     sections: list[tuple[str, str, list[str]]] = []
     for line in text.splitlines():
@@ -1512,12 +1525,15 @@ def parse_sway_file(text: str) -> SwayFileRead:
         else:
             prelude.append(line)
     bars, stray = [], []
+    under_bars = False
     for line in prelude:
-        bar = BAR_LINE_RE.match(line)
+        bar = BAR_LINE_RE.match(line) if under_bars else None
         if bar:
             bars.append(bar.group(1))
-        elif not (not line.strip() or line in SWAY_FILE_HEADER or line == BARS_TITLE or LOOK_LINE_RE.match(line)
-                  or (line.startswith("exec ") and line.endswith(" start"))):
+        elif line == BARS_TITLE:
+            under_bars = True
+        elif not (not line.strip() or line in SWAY_FILE_HEADER or LOOK_LINE_RE.match(line)
+                  or (start_line and line == start_line) or START_LINE_RE.match(line)):
             stray.append(line)
     blocks: dict[str, tuple[str, ...]] = {}
     for name, header, body in sections:
@@ -1536,7 +1552,7 @@ def read_own_sway_file(ctx: Context, ledger: Ledger) -> SwayFileRead | None:
     if state not in ("ours", "changed") or not _is_plain_file(target):
         return None
     try:
-        read = parse_sway_file(target.read_text(encoding="utf-8"))
+        read = parse_sway_file(target.read_text(encoding="utf-8"), _start_line(ctx))
     except (OSError, UnicodeDecodeError):
         return None
     return dataclasses.replace(read, stray=()) if state == "ours" else read
@@ -1782,7 +1798,9 @@ def _number(value: Any) -> bool:
 def strip_edge(x: float, y: float, w: float, h: float, width: float, height: float) -> str:
     """The edge of a `width` x `height` screen along which a surface at x, y (relative to the screen),
     `w` wide and `h` high, lies as a bar: at least half the screen long, at most 15% of it thick, and
-    touching that edge. "" for any other shape."""
+    touching that edge. "" for any other shape, and for one that does not lie on the screen."""
+    if x < 0 or y < 0 or x + w > width or y + h > height:
+        return ""
     if w >= width / 2 and h <= height * 0.15:
         if y <= 0:
             return "top"
@@ -2763,7 +2781,7 @@ def setup_sway_file(ctx: Context, args: argparse.Namespace, log: Log) -> Theme:
         raise ToolError(f"~/.config/sway/config does not seem to include {ctx.tilde(target.parent)}/; add this "
                         f"line to the end of it, or pass --force if it does in a way {PROG} cannot read:\n  {line}")
     if old_state == "changed":
-        if not args.force:
+        if state == "absent" and not args.force:
             raise ToolError(f"{old_key}, which an older {PROG} wrote, has changed since; it is left alone, and {key} "
                             "is not written beside it, which would load the theme twice. Move it away, or pass --force")
         log.warn(f"{old_key} has changed since {PROG} wrote it; it is left in place beside {key}")
@@ -3106,8 +3124,11 @@ def build_parser() -> argparse.ArgumentParser:
     for name, help_text in (("setup", f"write the theme's own sway file, ~/.config/sway/{SWAY_FILE}, ask about "
                                       "what the theme offers, and apply the theme; your own sway configuration "
                                       "is not changed"),
-                            ("include", "the same as setup, under its old name")):
+                            ("include", "setup as it was before 0.3: write the file only, asking nothing and "
+                                        "applying nothing")):
         setup = add(name, cmd_setup, help_text)
+        if name == "include":
+            setup.set_defaults(no_questions=True, no_apply=True)
         setup.add_argument("name", nargs="?", help=theme_help + "; the default is the active theme")
         setup.add_argument("--yes", action="store_true", help="turn on everything the theme offers")
         setup.add_argument("--on", action="append", default=[], metavar="NAME", help="turn on one offer, unasked")

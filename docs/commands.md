@@ -38,7 +38,7 @@ On a machine with no `~/.config/themes` yet, the first command you run makes tha
   - `--dry-run` prints the file and what would happen, and writes nothing.
   - `--force` writes the file even when your configuration does not seem to include the directory, which the tool can only tell for plain paths and file-name patterns, when it already names a file under `active`, or when the include file of an older release has changed. It also drops lines of the file that the tool does not write.
   - `--remove` deletes the file, and the include file of an older release, where each is still the tool's.
-- `include` is `setup` under its old name.
+- `include` is `setup` as it was before 0.3: it writes the file, asks nothing, and applies nothing.
 - `apply <theme>` switches to the theme. See [What apply does](how-it-works.md#what-apply-does).
   - `--only STEPS` runs only the named steps, given as a comma list of `link`, `copy`, `sway`, `processes`, `gsettings`, and `system`. It is meant for repairs. For example, `--only copy` puts the copies in place and leaves `active` alone.
   - `--system` also prints the root commands for the login screen.

@@ -80,6 +80,12 @@ class OtherBarTests(SessionCase):
             surface("absolute", (1920, 0, 2560, 40)), surface("relative", (0, 1400, 2560, 40))]))
         self.assertEqual(lines, ["another bar: absolute, along the top edge", "another bar: relative, along the bottom edge"])
 
+    def test_an_absolute_extent_on_a_screen_far_from_the_origin_gets_its_own_edge(self):
+        # Read as relative, these would lie off the screen and pass for strips along its far edges.
+        lines = self.other_bars(((0, 0, 1920, 1080), []), ((1920, 1080, 2560, 1440), [
+            surface("upper", (1920, 1080, 2560, 40)), surface("lefthand", (1920, 1080, 40, 1440))]))
+        self.assertEqual(lines, ["another bar: upper, along the top edge", "another bar: lefthand, along the left edge"])
+
     def test_without_sway_or_without_the_tools_file_nothing_is_looked_for(self):
         self.outputs(((0, 0, 1920, 1080), [surface("waybar", TOP)]))
         self.assertNotIn("another bar", self.ctl("apply", "gamma").stdout)
