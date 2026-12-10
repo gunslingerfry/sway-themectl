@@ -29,8 +29,17 @@ class SessionCase(SwayFileCase):
         out = self.ctl("apply", "gamma", SWAYSOCK="sandbox").stdout
         return [line for line in out.splitlines() if line.startswith("another bar: ")]
 
-    def nags(self):
-        return [line for line in self.stub_calls() if line.startswith("swaynag|")]
+    def nags(self, timeout=10):
+        """The swaynag calls, once the stand-in has logged as many as the tool's journal says it showed: the
+        tool does not wait for swaynag."""
+        journal = self.state / "journal.log"
+        shown = journal.read_text().count(" swaynag ") if journal.exists() else 0
+        deadline = time.monotonic() + timeout
+        while True:
+            calls = [line for line in self.stub_calls() if line.startswith("swaynag|")]
+            if len(calls) >= shown or time.monotonic() > deadline:
+                return calls
+            time.sleep(0.05)
 
     def checks_done(self, count, timeout=15):
         """Wait until the detached child of `start` has finished `count` times in all."""
