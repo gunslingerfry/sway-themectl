@@ -48,8 +48,10 @@ DEFAULT_MENU = ("rofi", "-dmenu", "-p", "Theme")
 
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*\Z")
 PACKAGE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9+_.:@-]*\Z")
+BUS_NAME_RE = re.compile(r"[A-Za-z_-][A-Za-z0-9_-]*(\.[A-Za-z_-][A-Za-z0-9_-]*)+\Z")
 PLAIN_PATH_RE = re.compile(r"~/[A-Za-z0-9_./+-]+\Z")   # a path sh takes as written, and expands the ~ of
-SWAY_INCLUDE = f"config.d/{PROG}.conf"   # under ~/.config/sway: the file `include` writes
+SWAY_INCLUDE = f"config.d/{PROG}.conf"   # under ~/.config/sway: the file `include` wrote before 0.3.0
+SWAY_FILE = f"config.d/zz-{PROG}.conf"    # under ~/.config/sway: the theme's sway file, named to be read last
 HEALTH_TIMEOUT_S = 3.0
 HEALTH_POLL_S = 0.1
 TEST_TIMEOUT_S = 10.0
@@ -115,6 +117,19 @@ class Context:
     @property
     def journal_path(self) -> Path:
         return self.state_dir / "journal.log"
+
+    @property
+    def sway_file(self) -> Path:
+        return self.home / ".config/sway" / SWAY_FILE
+
+    @property
+    def old_sway_file(self) -> Path:
+        return self.home / ".config/sway" / SWAY_INCLUDE
+
+    @property
+    def offers_path(self) -> Path:
+        """The offers that were last on, with their lines, so that one the next theme lacks comes back later."""
+        return self.state_dir / "offers.json"
 
     @property
     def current_path(self) -> Path:
@@ -1071,6 +1086,12 @@ class Ledger:
     def save(self) -> None:
         write_atomic(self.path, json.dumps(self.as_dict(), indent=2, sort_keys=True) + "\n")
 
+    def forget(self, key: str) -> None:
+        """Drop a copy the tool has removed."""
+        self.copies.pop(key, None)
+        self.originals.pop(key, None)
+        self.save()
+
     def clear(self) -> None:
         self.path.unlink(missing_ok=True)
 
@@ -1331,12 +1352,15 @@ def effective_sddm_theme(ctx: Context) -> str | None:
     return effective
 
 
-def sway_config_mentions_active(ctx: Context) -> bool:
-    """Whether any file under ~/.config/sway names a path under themes/active/."""
+def sway_config_mentions_active(ctx: Context, skip: Iterable[Path] = ()) -> bool:
+    """Whether any file under ~/.config/sway, other than those in `skip`, names a path under themes/active/."""
+    skipped = set(skip)
     for current, dirnames, filenames in os.walk(ctx.home / ".config/sway"):
         dirnames[:] = [name for name in dirnames if name not in VIEW_SKIPPED]
         for name in filenames:
             path = Path(current) / name
+            if path in skipped:
+                continue
             with contextlib.suppress(OSError):
                 if path.stat().st_size <= SWAY_SCAN_LIMIT and b"themes/active/" in path.read_bytes():
                     return True
@@ -1384,19 +1408,335 @@ def sway_includes(ctx: Context, target: Path) -> bool:
     return False
 
 
+def _start_line(ctx: Context) -> str:
+    """The line that starts the theme's programs with sway. The tool is named by the path it was run
+    by, since sway's own PATH may be shorter than a shell's."""
+    tool = Path(os.path.abspath(sys.argv[0]))
+    # sway hands the line to sh: a plain ~/ path is expanded there, and any other is quoted whole.
+    word = ctx.tilde(tool) if PLAIN_PATH_RE.match(ctx.tilde(tool)) else shlex.quote(str(tool))
+    return f"exec {word} start"
+
+
 def sway_include_text(ctx: Context, theme: Theme) -> str:
-    """What the include file holds for `theme`: a line for each of its [sway] files, through
-    `active`, and the line that starts the theme's programs with sway. The tool is named by the
-    path it was run by, since sway's own PATH may be shorter than a shell's."""
+    """What the include file of a release before 0.3.0 holds for `theme`: a line for each of its [sway]
+    files, through `active`, and the start line. `apply` keeps such a file up to date."""
     lines = [f"include {ctx.tilde(ctx.active_link)}/{rel}" for rel in (theme.manifest.sway_vars, theme.manifest.sway_theme)
              if rel]
     if not lines:
         raise ToolError(f"theme '{theme.qualified}' has no [sway] files to include")
-    tool = Path(os.path.abspath(sys.argv[0]))
-    # sway hands the line to sh: a plain ~/ path is expanded there, and any other is quoted whole.
-    word = ctx.tilde(tool) if PLAIN_PATH_RE.match(ctx.tilde(tool)) else shlex.quote(str(tool))
     return (f"# Written by `{PROG} include`. It makes sway follow the active theme, and start its programs.\n"
-            f"# Take it off with: {PROG} include --remove\n" + "\n".join(lines) + f"\nexec {word} start\n")
+            f"# Take it off with: {PROG} include --remove\n" + "\n".join(lines) + f"\n{_start_line(ctx)}\n")
+
+
+# --------------------------------------------------------------------------- #
+# The theme's sway file: written by the tool, read back to keep what the person turned on
+
+
+SWAY_FILE_HEADER = (
+    f"# {PROG}'s own file. sway reads it last, so what it says wins. Add no lines of your own here.",
+    "# Each offer at the end starts off. Turn one on by removing the # from its lines.",
+    f"# {PROG} rewrites this file when the theme changes; it keeps each offer that is on, and any key you changed.",
+    f"# To take the file off: {PROG} setup --remove",
+)
+BARS_TITLE = "# sway's own bars, hidden while the theme draws its own:"
+OFFER_RE = re.compile(r"# --- ([A-Za-z0-9][A-Za-z0-9_.-]*):(?: |\Z)")
+BAR_LINE_RE = re.compile(r"bar (\S+) mode invisible\Z")
+BAR_ID_RE = re.compile(r"[A-Za-z0-9_.:@+-]+\Z")
+LOOK_LINE_RE = re.compile(rf"include ~/\.config/themes/{ACTIVE}/\S+\Z")
+DBUS_SERVICE_DIRS = ("/usr/share/dbus-1/services", "/usr/local/share/dbus-1/services")
+
+
+@dataclasses.dataclass(frozen=True)
+class SwayFileRead:
+    """The tool's sway file, read back.
+
+    `blocks` maps each offer block's name to its lines, less blank lines and the tool's own notes
+    (`#` alone, or `# ` and text): what is left are the offer's lines, commented out or not. `bars`
+    holds the ids of its `bar <id> mode invisible` lines, and `stray` every line outside the offer
+    blocks that the tool does not write, and every line of a second block of the same name.
+    """
+    text: str
+    blocks: dict[str, tuple[str, ...]]
+    bars: tuple[str, ...]
+    stray: tuple[str, ...]
+
+
+def _is_comment(line: str) -> bool:
+    return line.lstrip().startswith("#")
+
+
+def _is_note(line: str) -> bool:
+    stripped = line.strip()
+    return stripped == "#" or stripped.startswith("# ")
+
+
+def block_is_on(lines: Iterable[str]) -> bool:
+    """An offer is on when at least one line of its block is not a comment."""
+    return any(not _is_comment(line) for line in lines)
+
+
+def parse_sway_file(text: str) -> SwayFileRead:
+    """Read the file the way `sway_file_text` writes it: lines the tool writes, then one block per
+    offer, from its `# --- <name>:` line to the next such line or the end of the file."""
+    prelude: list[str] = []
+    sections: list[tuple[str, str, list[str]]] = []
+    for line in text.splitlines():
+        found = OFFER_RE.match(line)
+        if found:
+            sections.append((found.group(1), line, []))
+        elif sections:
+            sections[-1][2].append(line)
+        else:
+            prelude.append(line)
+    bars, stray = [], []
+    for line in prelude:
+        bar = BAR_LINE_RE.match(line)
+        if bar:
+            bars.append(bar.group(1))
+        elif not (not line.strip() or line in SWAY_FILE_HEADER or line == BARS_TITLE or LOOK_LINE_RE.match(line)
+                  or (line.startswith("exec ") and line.endswith(" start"))):
+            stray.append(line)
+    blocks: dict[str, tuple[str, ...]] = {}
+    for name, header, body in sections:
+        if name in blocks:
+            stray += [header, *(line for line in body if line.strip())]
+        else:
+            blocks[name] = tuple(line for line in body if line.strip() and not _is_note(line))
+    return SwayFileRead(text, blocks, tuple(bars), tuple(stray))
+
+
+def read_own_sway_file(ctx: Context, ledger: Ledger) -> SwayFileRead | None:
+    """The tool's sway file read back, or None when there is none: nothing at its path, or something the
+    ledger does not know as the tool's. A file still exactly as written has no stray lines by definition."""
+    target = ctx.sway_file
+    state = ledger.owner(ctx.tilde(target), target)
+    if state not in ("ours", "changed") or not _is_plain_file(target):
+        return None
+    try:
+        read = parse_sway_file(target.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError):
+        return None
+    return dataclasses.replace(read, stray=()) if state == "ours" else read
+
+
+def load_saved_offers(ctx: Context) -> dict[str, tuple[str, ...]]:
+    """offers.json: each offer that was last on, by name, with its lines."""
+    try:
+        data = json.loads(ctx.offers_path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+    except (OSError, json.JSONDecodeError) as err:
+        raise ToolError(f"{ctx.offers_path}: {err}") from None
+    if not isinstance(data, dict):
+        raise ToolError(f"{ctx.offers_path}: must hold a JSON object")
+    return {name: tuple(lines) for name, lines in data.items()
+            if isinstance(lines, list) and all(isinstance(line, str) for line in lines)}
+
+
+def save_offers(ctx: Context, saved: dict[str, tuple[str, ...]]) -> None:
+    if saved:
+        write_atomic(ctx.offers_path, json.dumps({name: list(lines) for name, lines in sorted(saved.items())},
+                                                 indent=2) + "\n")
+    else:
+        ctx.offers_path.unlink(missing_ok=True)
+
+
+Kept = dict[str, tuple[str, ...] | None]    # offer name -> its lines when it is on, or None when it is off
+
+
+def kept_offers(theme: Theme, read: SwayFileRead | None, saved: dict[str, tuple[str, ...]]) -> Kept:
+    """Each offer of `theme` as the tool's file has it: its block's lines when on. An offer the file has no
+    block for is as offers.json saved it. With no file of the tool's, every offer is off."""
+    kept: Kept = {}
+    for offer in theme.manifest.offers:
+        if read is None:
+            lines = None
+        elif offer.name in read.blocks:
+            lines = read.blocks[offer.name] if block_is_on(read.blocks[offer.name]) else None
+        else:
+            lines = saved.get(offer.name)
+        kept[offer.name] = lines
+    return kept
+
+
+def offer_states(ctx: Context, theme: Theme) -> dict[str, bool]:
+    """Whether each offer of `theme` is on, by the tool's sway file; all are on when there is no such file."""
+    read = read_own_sway_file(ctx, Ledger(ctx.ledger_path))
+    if read is None:
+        return {offer.name: True for offer in theme.manifest.offers}
+    return {name: lines is not None for name, lines in kept_offers(theme, read, load_saved_offers(ctx)).items()}
+
+
+def swaymsg_json(kind: str) -> Any:
+    """What `swaymsg -t <kind>` answers, as JSON; None without a running sway or swaymsg, or with no answer."""
+    if not os.environ.get("SWAYSOCK") or shutil.which("swaymsg") is None:
+        return None
+    try:
+        result = run_tool(["swaymsg", "-r", "-t", kind], timeout=TEST_TIMEOUT_S)
+        return json.loads(result.stdout) if result.returncode == 0 else None
+    except (ToolError, subprocess.TimeoutExpired, json.JSONDecodeError):
+        return None
+
+
+def sway_bar_ids() -> list[str] | None:
+    """The ids of the bars sway reports (its own, swaybar), or None when sway cannot be asked."""
+    ids = swaymsg_json("get_bar_config")
+    return [bar_id for bar_id in ids if isinstance(bar_id, str)] if isinstance(ids, list) else None
+
+
+def is_swayfx() -> bool:
+    """Whether the compositor is swayfx, as `sway --version` says."""
+    if shutil.which("sway") is None:
+        return False
+    try:
+        result = run_tool(["sway", "--version"], timeout=TEST_TIMEOUT_S)
+    except (ToolError, subprocess.TimeoutExpired):
+        return False
+    return "swayfx" in (result.stdout + result.stderr).lower()
+
+
+@dataclasses.dataclass(frozen=True)
+class BusService:
+    """A D-Bus service file that claims a bus name: where it is (as messages show it), what it runs, and its unit."""
+    path: str
+    exec: str
+    unit: str
+    masked: bool
+
+    @property
+    def mask_command(self) -> str:
+        """The command that keeps the service from starting, when it has a unit that is not masked yet."""
+        return f"systemctl --user mask --now {shlex.quote(self.unit)}" if self.unit and not self.masked else ""
+
+
+def _service_fields(path: Path) -> dict[str, str]:
+    fields = {}
+    with contextlib.suppress(OSError, UnicodeDecodeError):
+        for line in path.read_text(encoding="utf-8").splitlines():
+            key, sep, value = line.partition("=")
+            if sep and not line.lstrip().startswith(("#", ";", "[")):
+                fields[key.strip()] = value.strip()
+    return fields
+
+
+def unit_masked(unit: str) -> bool:
+    """Whether `systemctl --user is-enabled` reports the unit as masked; without systemctl it does not."""
+    try:
+        result = run_tool(["systemctl", "--user", "is-enabled", unit], timeout=TEST_TIMEOUT_S)
+    except (ToolError, subprocess.TimeoutExpired):
+        return False
+    return result.stdout.strip().startswith("masked")
+
+
+def bus_services(ctx: Context, bus_name: str) -> list[BusService]:
+    """The service files on this machine whose Name= is `bus_name`: in the system's directories, then
+    under $XDG_DATA_HOME."""
+    data_home = os.environ.get("XDG_DATA_HOME", "")
+    data_home_dir = Path(data_home) if data_home.startswith("/") else ctx.home / ".local/share"
+    places = [(ctx.system_path(directory), directory) for directory in DBUS_SERVICE_DIRS]
+    places.append((data_home_dir / "dbus-1/services", ctx.tilde(data_home_dir / "dbus-1/services")))
+    found = []
+    for directory, shown in places:
+        for path in sorted(directory.glob("*.service")) if directory.is_dir() else ():
+            fields = _service_fields(path)
+            if fields.get("Name") == bus_name:
+                unit = fields.get("SystemdService", "")
+                found.append(BusService(f"{shown}/{path.name}", fields.get("Exec", ""), unit,
+                                        bool(unit) and unit_masked(unit)))
+    return found
+
+
+def bus_finding_lines(services: Iterable[BusService]) -> list[str]:
+    """Comment lines for an offer's block: what claims its bus name here, and the command that would stop it."""
+    lines = []
+    for service in services:
+        lines.append(f"# Here, {service.path} also claims the name; it runs: {service.exec or '(no Exec= line)'}")
+        if service.mask_command:
+            lines.append(f"# To keep it from taking the name, run: {service.mask_command}")
+    return lines
+
+
+def sway_file_text(ctx: Context, theme: Theme, kept: Kept, bars: Sequence[str], fx: bool,
+                   findings: dict[str, list[str]]) -> str:
+    """The text of the theme's sway file.
+
+    In order: the header; an include line for each [sway] file through `active` (`fx` only when
+    `fx`, under swayfx); the start line; a `bar <id> mode invisible` line for each of `bars`; and a
+    block per offer. An offer that is on holds its `kept` lines as they stand; one that is off is
+    written fresh from the manifest, each line commented out. `findings` holds comment lines about
+    what this machine has for an offer's bus name.
+    """
+    manifest = theme.manifest
+    look = (manifest.sway_vars, manifest.sway_theme, manifest.sway_fx if fx else "")
+    lines = [*SWAY_FILE_HEADER, *(f"include {ctx.tilde(ctx.active_link)}/{rel}" for rel in look if rel), _start_line(ctx)]
+    if bars:
+        lines += ["", BARS_TITLE, *(f"bar {bar_id} mode invisible" for bar_id in bars)]
+    for offer in manifest.offers:
+        lines += ["", f"# --- {offer.name}: {offer.about}", *(f"# {note}".rstrip() for note in offer.note)]
+        on = kept.get(offer.name)
+        lines += list(on) if on is not None else [f"#{line}" for line in offer.lines]
+        lines += findings.get(offer.name, [])
+    return "\n".join(lines) + "\n"
+
+
+@dataclasses.dataclass(frozen=True)
+class SwayFilePlan:
+    """The sway file to write: its text, each offer's lines when on (None when off), the ids of the
+    bars it hides, and what offers.json is to hold."""
+    text: str
+    kept: Kept
+    bars: tuple[str, ...]
+    saved: dict[str, tuple[str, ...]]
+
+    @property
+    def digest(self) -> str:
+        return hashlib.sha256(self.text.encode()).hexdigest()
+
+    def report(self) -> list[str]:
+        """One plain line for each bar it hides and for each offer, on or off."""
+        return ([f"hide sway's own bar {bar_id}" for bar_id in self.bars]
+                + [f"offer {name}: {'off' if lines is None else 'on'}" for name, lines in self.kept.items()])
+
+
+def plan_sway_file(ctx: Context, theme: Theme, read: SwayFileRead | None, kept: Kept, log: Log) -> SwayFilePlan:
+    """Ask this machine what the file needs (sway's bars, swayfx, what claims each bus name) and
+    render it for `kept`. Without a running sway, the bars are those of the file `read`, if any."""
+    manifest = theme.manifest
+    bars: tuple[str, ...] = ()
+    if manifest.frame.draws_bar:
+        ids = sway_bar_ids()
+        if ids is None:
+            bars = read.bars if read is not None else ()
+        else:
+            for bar_id in ids:
+                if not BAR_ID_RE.fullmatch(bar_id):
+                    log.warn(f"sway's bar {bar_id!r} is not hidden: {PROG} writes plain bar ids only")
+            bars = tuple(bar_id for bar_id in ids if BAR_ID_RE.fullmatch(bar_id))
+    fx = bool(manifest.sway_fx) and is_swayfx()
+    findings = {offer.name: bus_finding_lines(bus_services(ctx, offer.bus_name))
+                for offer in manifest.offers if offer.bus_name}
+    saved = dict(load_saved_offers(ctx)) if read is not None else {}
+    for name, lines in (read.blocks.items() if read is not None else ()):
+        if block_is_on(lines):
+            saved[name] = lines
+        else:
+            saved.pop(name, None)
+    for name, lines in kept.items():
+        if lines is None:
+            saved.pop(name, None)
+        else:
+            saved[name] = lines
+    return SwayFilePlan(sway_file_text(ctx, theme, kept, bars, fx, findings), kept, bars, saved)
+
+
+def write_sway_file(ctx: Context, ledger: Ledger, plan: SwayFilePlan) -> None:
+    """Record the file in the ledger as a copy, then write it, then offers.json. The caller holds the state lock."""
+    key = ctx.tilde(ctx.sway_file)
+    ledger.originals.setdefault(key, "absent")
+    ledger.copies[key] = plan.digest
+    ledger.save()
+    write_atomic(ctx.sway_file, plan.text)
+    save_offers(ctx, plan.saved)
 
 
 def check_sway_config(ctx: Context, theme: Theme, log: Log) -> None:
@@ -1670,8 +2010,31 @@ class ApplyRun:
             install_file(src, entry.dest)
             self.wrote_files = True
 
+    def refresh_sway_file(self) -> None:
+        """Rewrite the tool's sway file for this theme, keeping each offer that is on, and say what it holds.
+
+        A file with lines the tool does not write is left as it is, with a warning: `setup --force` drops them.
+        """
+        read = read_own_sway_file(self.ctx, self.ledger)
+        if read is None:
+            return
+        key = self.ctx.tilde(self.ctx.sway_file)
+        if read.stray:
+            self.log.warn(f"{key} is not rewritten for {self.theme.qualified}: it holds lines {PROG} does not write: "
+                          + "; ".join(read.stray) + f". Move them to a file of your own, or run `{PROG} setup --force` "
+                          "to drop them")
+            return
+        plan = plan_sway_file(self.ctx, self.theme, read, kept_offers(self.theme, read, load_saved_offers(self.ctx)),
+                              self.log)
+        if plan.text != read.text:
+            self.log.info("include", f"rewrite {key} for {self.theme.qualified}", dest=self.ctx.sway_file)
+        if not self.dry and (plan.text != read.text or self.ledger.copies.get(key) != plan.digest):
+            write_sway_file(self.ctx, self.ledger, plan)
+        for line in plan.report():
+            self.log.info("include.report", line)
+
     def refresh_sway_include(self) -> None:
-        """Keep the file `include` wrote in step with this theme's [sway] files, while it is still as written."""
+        """Keep the file `include` wrote before 0.3.0 in step with this theme's [sway] files, while it is still as written."""
         target = self.ctx.home / ".config/sway" / SWAY_INCLUDE
         key = self.ctx.tilde(target)
         if key not in self.ledger.copies or self.ledger.owner(key, target) != "ours":
@@ -1689,6 +2052,7 @@ class ApplyRun:
     def step_sway(self) -> None:
         if self.theme.manifest.sway_vars or self.theme.manifest.sway_theme:
             self.refresh_sway_include()
+        self.refresh_sway_file()
         if self.dry:
             self.log.info("flip", f"would point active -> {self.theme.qualified}")
         else:
@@ -1929,12 +2293,29 @@ class Rollback:
                 self.log.info("rollback.keep", f"leave {key} in place: it no longer points where {PROG} pointed it")
 
     def remove_copies(self) -> None:
+        sway_key = self.ctx.tilde(self.ctx.sway_file)
         for key, digest in sorted(self.ledger.copies.items()):
             dest = self.ctx.untilde(key)
-            if _is_plain_file(dest) and sha256_file(dest) == digest:
+            if key == sway_key:
+                self.remove_sway_file()
+            elif _is_plain_file(dest) and sha256_file(dest) == digest:
                 self._remove(dest, f"remove {key}", dest.unlink)
             elif os.path.lexists(dest):
                 self.log.info("rollback.keep", f"leave {key} in place: it changed since {PROG} wrote it")
+
+    def remove_sway_file(self) -> None:
+        """Remove the theme's sway file, with offers.json, while it holds only what the tool writes and
+        the offers the person turned on."""
+        target = self.ctx.sway_file
+        key = self.ctx.tilde(target)
+        read = read_own_sway_file(self.ctx, self.ledger)
+        if read is not None and not read.stray:
+            def remove() -> None:
+                target.unlink()
+                self.ctx.offers_path.unlink(missing_ok=True)
+            self._remove(target, f"remove {key}", remove)
+        elif os.path.lexists(target):
+            self.log.info("rollback.keep", f"leave {key} in place: it holds lines {PROG} does not write")
 
     def restore_originals(self) -> None:
         """Rename each recorded original back from its backup, unless it is gone or something is in the way."""
@@ -2006,6 +2387,12 @@ class Rollback:
 
 
 def cmd_rollback(ctx: Context, args: argparse.Namespace) -> int:
+    run_rollback(ctx, args)
+    return 0
+
+
+def run_rollback(ctx: Context, args: argparse.Namespace) -> set[Path]:
+    """`rollback`; returns what it removed (in a dry run, what it would remove)."""
     with contextlib.nullcontext() if args.dry_run else state_lock(ctx):
         run = Rollback(ctx, args.dry_run)
         if run.pending():
@@ -2020,7 +2407,13 @@ def cmd_rollback(ctx: Context, args: argparse.Namespace) -> int:
             print(f"  {command}")
     print(f"Your sway configuration may still include files under {ctx.tilde(ctx.active_link)}/; "
           "remove those lines if you no longer use it.")
-    return 0
+    return run.removed
+
+
+def cmd_uninstall(ctx: Context, args: argparse.Namespace) -> int:
+    """`rollback`, then `setup --remove` for what the rollback left."""
+    removed = run_rollback(ctx, args)
+    return remove_sway_files(ctx, args.dry_run, skip=removed)
 
 
 # --------------------------------------------------------------------------- #
@@ -2127,59 +2520,165 @@ def cmd_packages(ctx: Context, args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_include(ctx: Context, args: argparse.Namespace) -> int:
-    """Write, or with --remove take off, the file under ~/.config/sway/config.d that includes the
-    theme's [sway] files. The person's own sway configuration is read and never written."""
+def cmd_setup(ctx: Context, args: argparse.Namespace) -> int:
+    """Write or rewrite the theme's sway file, ask about each offer that is off, then apply the theme;
+    with --remove, take the file off. The person's own sway configuration is read and never written."""
+    if args.remove:
+        return remove_sway_files(ctx, args.dry_run)
     log = Log(None if args.dry_run else ctx.journal_path, args.dry_run)
-    sway_dir = ctx.home / ".config/sway"
-    target = sway_dir / SWAY_INCLUDE
-    key = ctx.tilde(target)
     with contextlib.nullcontext() if args.dry_run else state_lock(ctx):
-        ledger = Ledger(ctx.ledger_path)
-        state = ledger.owner(key, target)
-        if args.remove:
-            if state == "absent":
-                print(f"no {key} to remove")
-            elif state != "ours":
-                raise ToolError(f"{key} is not as {PROG} wrote it; it is left alone")
-            else:
-                log.info("include.remove", f"remove {key}", dest=target)
-                if not args.dry_run:
-                    target.unlink()
-                    del ledger.copies[key]
-                    ledger.originals.pop(key, None)
-                    ledger.save()
-            return 0
-        theme = load_theme(ctx, args.name) if args.name else load_active(ctx, log)
-        if theme is None:
-            raise ToolError("no theme is active; name the theme whose sway files to include")
-        text = sway_include_text(ctx, theme)
-        digest = hashlib.sha256(text.encode()).hexdigest()
-        if state == "ours" and ledger.copies[key] == digest:
-            print(f"{key} is already in place")
-            return 0
-        if state in ("foreign", "changed"):
-            raise ToolError(f"{key} exists and is not as {PROG} wrote it; move it away first")
-        if not (sway_dir / "config").is_file():
-            raise ToolError("no ~/.config/sway/config; sway runs from /etc/sway/config. Copy that file to "
-                            "~/.config/sway/config first (see the README)")
-        line = f"include {ctx.tilde(target.parent)}/*"
-        if not target.parent.is_dir():
-            raise ToolError(f"no {ctx.tilde(target.parent)}/; make that directory and add this line to the end of "
-                            f"~/.config/sway/config:\n  {line}")
-        if state == "absent" and sway_config_mentions_active(ctx) and not args.force:
-            raise ToolError(f"your sway configuration already includes files under {ctx.tilde(ctx.active_link)}/; "
-                            "a second include would load the theme twice. Remove those lines first, or pass --force")
-        if not sway_includes(ctx, target) and not args.force:
-            raise ToolError(f"~/.config/sway/config does not seem to include {ctx.tilde(target.parent)}/; add this "
-                            f"line to the end of it, or pass --force if it does in a way {PROG} cannot read:\n  {line}")
-        log.info("include", f"write {key}", dest=target)
+        theme = setup_sway_file(ctx, args, log)
+    if args.no_apply:
         if not args.dry_run:
-            ledger.originals.setdefault(key, "absent")
-            ledger.copies[key] = digest
-            ledger.save()
-            write_atomic(target, text)
-    print(f"sway reads it at its next reload; `{PROG} apply {theme.qualified}` reloads sway")
+            print(f"sway reads it at its next reload; `{PROG} apply {theme.qualified}` reloads sway")
+        return 0
+    return run_apply(ctx, theme.qualified, ApplyOptions(dry_run=args.dry_run))
+
+
+def setup_sway_file(ctx: Context, args: argparse.Namespace, log: Log) -> Theme:
+    """`setup` up to the apply: the checks, the choices, and the write (in a dry run, the print)."""
+    sway_dir = ctx.home / ".config/sway"
+    target, old = ctx.sway_file, ctx.old_sway_file
+    key, old_key = ctx.tilde(target), ctx.tilde(old)
+    ledger = Ledger(ctx.ledger_path)
+    state, old_state = ledger.owner(key, target), ledger.owner(old_key, old)
+    theme = load_theme(ctx, args.name) if args.name else load_active(ctx, log)
+    if theme is None:
+        raise ToolError("no theme is active; name the theme whose sway files to include")
+    if not (theme.manifest.sway_vars or theme.manifest.sway_theme):
+        raise ToolError(f"theme '{theme.qualified}' has no [sway] files to include")
+    wanted = offer_flags(theme, args)
+    read = read_own_sway_file(ctx, ledger)
+    if state == "foreign" or (state == "changed" and read is None):
+        raise ToolError(f"{key} exists and is not as {PROG} wrote it; move it away first")
+    if read is not None and read.stray and not args.force:
+        raise ToolError(f"{key} is not as {PROG} wrote it: it holds lines {PROG} does not write, which a rewrite "
+                        "would drop:\n" + "".join(f"  {line}\n" for line in read.stray)
+                        + "Move them to a file of your own, or pass --force to drop them")
+    if not (sway_dir / "config").is_file():
+        raise ToolError("no ~/.config/sway/config; sway runs from /etc/sway/config. Copy that file to "
+                        "~/.config/sway/config first (see the README)")
+    line = f"include {ctx.tilde(target.parent)}/*"
+    if not target.parent.is_dir():
+        raise ToolError(f"no {ctx.tilde(target.parent)}/; make that directory and add this line to the end of "
+                        f"~/.config/sway/config:\n  {line}")
+    own_old = (old,) if old_state in ("ours", "changed") else ()
+    if state == "absent" and sway_config_mentions_active(ctx, skip=own_old) and not args.force:
+        raise ToolError(f"your sway configuration already includes files under {ctx.tilde(ctx.active_link)}/; "
+                        "a second include would load the theme twice. Remove those lines first, or pass --force")
+    if not sway_includes(ctx, target) and not args.force:
+        raise ToolError(f"~/.config/sway/config does not seem to include {ctx.tilde(target.parent)}/; add this "
+                        f"line to the end of it, or pass --force if it does in a way {PROG} cannot read:\n  {line}")
+    if old_state == "changed":
+        if not args.force:
+            raise ToolError(f"{old_key}, which an older {PROG} wrote, has changed since; it is left alone, and {key} "
+                            "is not written beside it, which would load the theme twice. Move it away, or pass --force")
+        log.warn(f"{old_key} has changed since {PROG} wrote it; it is left in place beside {key}")
+    ask = sys.stdin.isatty() and not args.no_questions and not args.dry_run
+    kept = choose_offers(theme, kept_offers(theme, read, load_saved_offers(ctx)), wanted, ask)
+    plan = plan_sway_file(ctx, theme, read, kept, log)
+    if read is not None and read.stray:
+        log.info("include.drop", f"drop from {key}: " + "; ".join(read.stray), dest=target)
+    if read is not None and plan.text == read.text:
+        print(f"{key} is already in place")
+    else:
+        log.info("include", f"write {key}", dest=target)
+        if args.dry_run:
+            print(plan.text, end="")
+    if not args.dry_run and (read is None or plan.text != read.text or ledger.copies.get(key) != plan.digest):
+        write_sway_file(ctx, ledger, plan)
+    if old_state == "ours":
+        log.info("include.remove", f"remove {old_key}: {key} takes its place", dest=old)
+        if not args.dry_run:
+            old.unlink()
+            ledger.forget(old_key)
+    for report in plan.report():
+        log.info("include.report", report)
+    if args.no_apply and not args.dry_run and theme.has_tokens and theme_json_path(theme).is_file():
+        write_theme_json(ctx, theme)
+    return theme
+
+
+def offer_flags(theme: Theme, args: argparse.Namespace) -> dict[str, bool]:
+    """The offers `--yes`, `--on`, and `--off` turn on (True) or off (False); a name the theme does not offer is an error."""
+    names = [offer.name for offer in theme.manifest.offers]
+    unknown = sorted({*args.on, *args.off} - set(names))
+    if unknown:
+        offers = f"it offers: {', '.join(names)}" if names else "it offers nothing"
+        raise ToolError(f"theme '{theme.qualified}' does not offer {', '.join(unknown)}; {offers}")
+    both = sorted(set(args.on) & set(args.off))
+    if both:
+        raise ToolError(f"both --on and --off name {', '.join(both)}")
+    wanted = dict.fromkeys(names, True) if args.yes else {}
+    wanted.update(dict.fromkeys(args.on, True))
+    wanted.update(dict.fromkeys(args.off, False))
+    return wanted
+
+
+def choose_offers(theme: Theme, kept: Kept, wanted: dict[str, bool], ask: bool) -> Kept:
+    """`kept` with the choices made: those in `wanted`, then, when `ask`, an answer for each offer still off.
+
+    An offer turned on keeps its lines when it was on already, and takes the manifest's otherwise.
+    """
+    chosen: Kept = {}
+    for offer in theme.manifest.offers:
+        lines = kept.get(offer.name)
+        choice = wanted.get(offer.name)
+        if choice is None and lines is None and ask:
+            choice = ask_yes(f"{offer.name}: {offer.about} Turn it on?")
+        if choice is False:
+            lines = None
+        elif choice and lines is None:
+            lines = offer.lines
+        chosen[offer.name] = lines
+    return chosen
+
+
+def ask_yes(question: str) -> bool:
+    """A yes-or-no question on the terminal; anything but yes, and the end of input, is no."""
+    try:
+        return input(f"{question} [y/N] ").strip().lower() in ("y", "yes")
+    except EOFError:
+        print()
+        return False
+
+
+def remove_sway_files(ctx: Context, dry_run: bool, skip: Iterable[Path] = ()) -> int:
+    """`setup --remove`: delete the tool's sway file, and the include file of an older release, where
+    each is still the tool's. offers.json goes with the file. Paths in `skip` are left out (an
+    uninstall's dry run has already said it removes them)."""
+    log = Log(None if dry_run else ctx.journal_path, dry_run)
+    target, old = ctx.sway_file, ctx.old_sway_file
+    key, old_key = ctx.tilde(target), ctx.tilde(old)
+    left = []
+    with contextlib.nullcontext() if dry_run else state_lock(ctx):
+        ledger = Ledger(ctx.ledger_path)
+        state, old_state = ledger.owner(key, target), ledger.owner(old_key, old)
+        read = read_own_sway_file(ctx, ledger)
+        if target in skip or state == "absent":
+            pass
+        elif read is None or read.stray:
+            lines = "".join(f"\n  {line}" for line in (read.stray if read is not None else ()))
+            left.append(f"{key} is not as {PROG} wrote it; it is left alone" + (f". It holds:{lines}" if lines else ""))
+        else:
+            log.info("include.remove", f"remove {key}", dest=target)
+            if not dry_run:
+                target.unlink()
+                ledger.forget(key)
+                ctx.offers_path.unlink(missing_ok=True)
+        if old in skip or old_state in ("absent", "foreign"):
+            pass
+        elif old_state == "changed":
+            left.append(f"{old_key} is not as {PROG} wrote it; it is left alone")
+        else:
+            log.info("include.remove", f"remove {old_key}", dest=old)
+            if not dry_run:
+                old.unlink()
+                ledger.forget(old_key)
+    if state == "absent" and old_state in ("absent", "foreign") and target not in skip:
+        print(f"no {key} to remove")
+    if left:
+        raise ToolError("; ".join(left))
     return 0
 
 
@@ -2406,13 +2905,25 @@ def build_parser() -> argparse.ArgumentParser:
                           help="a repository the theme names packages for, such as arch or debian; several are "
                                "tried in order; the default is what /etc/os-release says")
     packages.add_argument("--all", action="store_true", help="list the packages for every requirement, not only the missing")
-    include = add("include", cmd_include, "write a file under ~/.config/sway/config.d that includes the theme's "
-                                          "sway files; your own sway configuration is not changed")
-    include.add_argument("name", nargs="?", help=theme_help + "; the default is the active theme")
-    include.add_argument("--remove", action="store_true", help="take the file off again")
-    include.add_argument("--dry-run", action="store_true", help="show what would happen; write nothing")
-    include.add_argument("--force", action="store_true", help="write the file even if your configuration does not "
-                                                              "seem to include the directory, or already names the theme")
+    for name, help_text in (("setup", f"write the theme's own sway file, ~/.config/sway/{SWAY_FILE}, ask about "
+                                      "what the theme offers, and apply the theme; your own sway configuration "
+                                      "is not changed"),
+                            ("include", "the same as setup, under its old name")):
+        setup = add(name, cmd_setup, help_text)
+        setup.add_argument("name", nargs="?", help=theme_help + "; the default is the active theme")
+        setup.add_argument("--yes", action="store_true", help="turn on everything the theme offers")
+        setup.add_argument("--on", action="append", default=[], metavar="NAME", help="turn on one offer, unasked")
+        setup.add_argument("--off", action="append", default=[], metavar="NAME", help="turn off one offer, unasked")
+        setup.add_argument("--no-questions", action="store_true", help="ask nothing")
+        setup.add_argument("--no-apply", action="store_true", help="write the file only; do not apply the theme")
+        setup.add_argument("--remove", action="store_true", help="take the file off again")
+        setup.add_argument("--dry-run", action="store_true", help="show the file and what would happen; write nothing")
+        setup.add_argument("--force", action="store_true", help="write the file even if your configuration does not "
+                                                                "seem to include the directory, or already names the "
+                                                                "theme, and drop lines of the file it does not write")
+    uninstall = add("uninstall", cmd_uninstall, "take the tool off: rollback, then setup --remove")
+    uninstall.add_argument("--dry-run", action="store_true", help="show what would happen; write nothing")
+    uninstall.add_argument("--yes", action="store_true", help="skip the confirmation")
     apply = add("apply", cmd_apply, "switch to a theme")
     apply.add_argument("name", help=theme_help)
     apply.add_argument("--only", type=csv_steps, default=[], metavar="STEPS",

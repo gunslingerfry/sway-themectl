@@ -16,19 +16,19 @@ class IncludeTests(ToolCase):
         super().setUp()
         self.sway = self.home / ".config/sway"
         self.config = self.sway / "config"
-        self.target = self.sway / "config.d/sway-themectl.conf"
+        self.target = self.sway / "config.d/zz-sway-themectl.conf"
         (self.sway / "config.d").mkdir()
         self.config.write_text("# mine\nset $mod Mod4\ninclude ~/.config/sway/config.d/*\n")
 
     def test_it_writes_the_two_lines_to_a_file_of_its_own(self):
         own = self.config.read_text()
         result = self.ctl("include", "alpha")
-        self.assertIn("write ~/.config/sway/config.d/sway-themectl.conf", result.stdout)
+        self.assertIn("write ~/.config/sway/config.d/zz-sway-themectl.conf", result.stdout)
         text = self.target.read_text()
         self.assertTrue(text.endswith(LINES), text)
         self.assertTrue(all(line.startswith("#") for line in text[:-len(LINES)].splitlines()))
         self.assertEqual(self.config.read_text(), own)
-        self.assertIn("~/.config/sway/config.d/sway-themectl.conf", self.ledger()["copies"])
+        self.assertIn("~/.config/sway/config.d/zz-sway-themectl.conf", self.ledger()["copies"])
         self.assertIn("already in place", self.ctl("include", "alpha").stdout)
 
     def test_apply_then_finds_sway_following_the_theme_and_rollback_takes_the_file_off(self):
@@ -56,7 +56,7 @@ class IncludeTests(ToolCase):
 
     def test_the_include_line_is_found_however_it_is_spelled(self):
         for line in ("include config.d/*", "include $HOME/.config/sway/config.d/*.conf", 'include "~/.config/sway/config.d/*"',
-                     "    include   ${XDG_CONFIG_HOME}/sway/config.d/sway-themectl.conf", "include ~/.config/sway/more.conf"):
+                     "    include   ${XDG_CONFIG_HOME}/sway/config.d/zz-sway-themectl.conf", "include ~/.config/sway/more.conf"):
             with self.subTest(line=line):
                 self.config.write_text(f"# mine\n{line}\n")
                 (self.sway / "more.conf").write_text("include config.d/*\n")      # reached only through the last spelling
@@ -82,11 +82,11 @@ class IncludeTests(ToolCase):
         self.assertFalse(self.target.exists())
 
     def test_remove_takes_off_only_a_file_still_as_written(self):
-        self.assertIn("no ~/.config/sway/config.d/sway-themectl.conf to remove", self.ctl("include", "--remove").stdout)
+        self.assertIn("no ~/.config/sway/config.d/zz-sway-themectl.conf to remove", self.ctl("include", "--remove").stdout)
         self.ctl("include", "alpha")
         self.ctl("include", "--remove")
         self.assertFalse(self.target.exists())
-        self.assertNotIn("~/.config/sway/config.d/sway-themectl.conf", self.ledger().get("copies", {}))
+        self.assertNotIn("~/.config/sway/config.d/zz-sway-themectl.conf", self.ledger().get("copies", {}))
         self.ctl("include", "alpha")
         self.target.write_text(self.target.read_text() + "# my own line\n")
         self.assertIn("is not as sway-themectl wrote it", self.ctl("include", "--remove", expect=1).stderr)
@@ -100,7 +100,7 @@ class IncludeTests(ToolCase):
 
     def test_a_dry_run_writes_nothing(self):
         before = self.whole_state()
-        self.assertIn("[dry-run] write ~/.config/sway/config.d/sway-themectl.conf", self.ctl("include", "alpha", "--dry-run").stdout)
+        self.assertIn("[dry-run] write ~/.config/sway/config.d/zz-sway-themectl.conf", self.ctl("include", "alpha", "--dry-run").stdout)
         self.assertEqual(self.whole_state(), before)
 
     def test_apply_rewrites_the_file_for_a_theme_whose_sway_files_are_named_otherwise(self):
@@ -110,7 +110,7 @@ class IncludeTests(ToolCase):
         manifest.write_text(manifest.read_text().replace('theme = "sway/theme.conf"', 'theme = "sway/look.conf"'))
         self.ctl("include", "alpha")
         self.ctl("apply", "alpha")
-        self.assertIn("rewrite ~/.config/sway/config.d/sway-themectl.conf for demo/gamma", self.ctl("apply", "gamma").stdout)
+        self.assertIn("rewrite ~/.config/sway/config.d/zz-sway-themectl.conf for demo/gamma", self.ctl("apply", "gamma").stdout)
         self.assertIn("include ~/.config/themes/active/sway/look.conf\nexec ", self.target.read_text())
         self.assertEqual(self.ctl("status").stdout.count("ledger drift: none"), 1)
 

@@ -8,6 +8,7 @@ the desktop session, and nothing is read from the real home directory.
 import fcntl
 import json
 import os
+import pty
 import secrets
 import shutil
 import subprocess
@@ -29,7 +30,8 @@ STATE = ".local/state/sway-themectl"
 
 STUB_HEADER = '{ printf \'%s\' "${0##*/}"; for a in "$@"; do printf \'|%s\' "$a"; done; printf \'\\n\'; } >> "$STUB_LOG"\n'
 STUB_BODIES = {
-    "sway": 'printf \'sway-check|HOME=%s|active=%s|vars=%s\\n\' "$HOME" "$(readlink "$HOME/.config/themes/active")" '
+    "sway": '[ "$1" = --version ] && { echo "${STUB_SWAY_VERSION:-sway version 1.10}"; exit 0; }\n'
+            'printf \'sway-check|HOME=%s|active=%s|vars=%s\\n\' "$HOME" "$(readlink "$HOME/.config/themes/active")" '
             '"$(cat "$HOME/.config/themes/active/sway/vars.conf" 2>/dev/null)" >> "$STUB_LOG"\n'
             '[ -n "$STUB_SWAY_OUTPUT" ] && echo "$STUB_SWAY_OUTPUT"\n',
     # A tiny settings store: one file per key under $STUB_GSETTINGS_DB/<schema>/<key>.
@@ -42,9 +44,45 @@ STUB_BODIES = {
                  '       [ -z "$STUB_KILL_TOOL" ] || kill -TERM "$PPID" ;;\n'
                  'esac\n',
     "rofi": 'cat >/dev/null\n[ -n "$STUB_MENU_CHOICE" ] && echo "$STUB_MENU_CHOICE"\n',
+    # What sway reports: $STUB_DATA/get_bar_config.json and $STUB_DATA/get_outputs.json, or an empty list.
+    "swaymsg": 'for a in "$@"; do case "$a" in get_bar_config|get_outputs) '
+               'cat "$STUB_DATA/$a.json" 2>/dev/null || echo "[]" ;; esac; done\n',
+    # `busctl --user status <name>`: $STUB_DATA/busctl-<name>, or no owner.
+    "busctl": 'cat "$STUB_DATA/busctl-$3" 2>/dev/null || { echo "Failed to get credentials" >&2; exit 1; }\n',
+    # `systemctl --user is-enabled <unit>`: $STUB_DATA/systemctl-<unit>, or enabled.
+    "systemctl": 'cat "$STUB_DATA/systemctl-$3" 2>/dev/null || echo enabled\n',
 }
-STUB_NAMES = ("gsettings", "swaymsg", "sway", "rofi", "sudo")
+STUB_NAMES = ("gsettings", "swaymsg", "sway", "rofi", "sudo", "swaynag", "busctl", "systemctl")
 INTERFACE = "org.gnome.desktop.interface"
+
+# A theme's offers and frame, for SwayFileCase.gamma.
+LAUNCHER = '''
+[[offer]]
+name = "launcher"
+about = "Open the theme's launcher with a key."
+note = ["Your own launcher keeps its key unless you choose the same one here."]
+sway = ["bindsym --no-warn $mod+d exec launch"]
+'''
+NOTIFY = '''
+[[offer]]
+name = "notifications"
+about = "Use the theme's notification service."
+note = ["Remove whatever starts your own notification daemon first."]
+process = "notify"
+bus_name = "org.freedesktop.Notifications"
+'''
+FRAME = '''
+[frame]
+bar = true
+surfaces = ["gamma-*"]
+'''
+LAUNCHER_OFF = ("# --- launcher: Open the theme's launcher with a key.\n"
+                "# Your own launcher keeps its key unless you choose the same one here.\n"
+                "#bindsym --no-warn $mod+d exec launch\n")
+LAUNCHER_ON = LAUNCHER_OFF.replace("#bindsym", "bindsym")
+NOTIFY_OFF = ("# --- notifications: Use the theme's notification service.\n"
+              "# Remove whatever starts your own notification daemon first.\n"
+              "#set $sway_themectl_notifications on\n")
 
 
 def tree_state(root: Path, skip: tuple[str, ...] = ()) -> dict:
@@ -89,6 +127,7 @@ class ToolCase(unittest.TestCase):
         self.sysbin = self.root / "sysbin"
         self.sysroot = self.root / "sysroot"
         self.stub_log = self.root / "stub.log"
+        self.stub_data = self.root / "stub-data"
         self.gsettings_db = self.root / "gsettings"
         self.themes = self.home / ".config/themes"
         self.state = self.home / ".local/state/sway-themectl"
@@ -112,6 +151,7 @@ class ToolCase(unittest.TestCase):
         for name, path in _basic_tool_paths().items():
             os.symlink(path, self.sysbin / name)
         self.stub_log.write_text("")
+        self.stub_data.mkdir()
         (self.gsettings_db / INTERFACE).mkdir(parents=True)
         (self.gsettings_db / INTERFACE / "gtk-theme").write_text("'Adwaita'\n")
         (self.gsettings_db / INTERFACE / "cursor-size").write_text("24\n")
@@ -212,7 +252,7 @@ class ToolCase(unittest.TestCase):
 
     def env(self, **extra):
         env = {"HOME": str(self.home), "PATH": f"{self.stubs}:{self.sysbin}", "LANG": "C.UTF-8",
-               "STUB_LOG": str(self.stub_log), "STUB_GSETTINGS_DB": str(self.gsettings_db),
+               "STUB_LOG": str(self.stub_log), "STUB_GSETTINGS_DB": str(self.gsettings_db), "STUB_DATA": str(self.stub_data),
                "SWAY_THEMECTL_SYSTEM_ROOT": str(self.sysroot), "PYTHONDONTWRITEBYTECODE": "1"}
         env.update(extra)
         return env
@@ -284,3 +324,50 @@ class ToolCase(unittest.TestCase):
 
     def settings_ini(self):
         return self.home / ".config/gtk-3.0/settings.ini"
+
+
+class SwayFileCase(ToolCase):
+    """A sway configuration that includes ~/.config/sway/config.d, and a theme `gamma` with offers."""
+
+    def setUp(self):
+        super().setUp()
+        self.sway = self.home / ".config/sway"
+        self.config = self.sway / "config"
+        self.target = self.sway / "config.d/zz-sway-themectl.conf"
+        self.old = self.sway / "config.d/sway-themectl.conf"
+        (self.sway / "config.d").mkdir()
+        self.config.write_text("# mine\nset $mod Mod4\ninclude ~/.config/sway/config.d/*\n")
+
+    def gamma(self, name="gamma", *, offers=LAUNCHER + NOTIFY, frame=FRAME, fx=False):
+        theme = self.make_theme(name, processes=("a",), extra_files={"sway/fx.conf": "blur enable\n"},
+                                extra_toml=self.process_toml("notify", self.comm("b")) + textwrap.dedent(offers + frame))
+        if fx:
+            manifest = theme / "theme.toml"
+            manifest.write_text(manifest.read_text().replace('theme = "sway/theme.conf"\n',
+                                                             'theme = "sway/theme.conf"\nfx = "sway/fx.conf"\n'))
+        return theme
+
+    def text(self):
+        return self.target.read_text()
+
+    def body(self):
+        """The file less its four header lines."""
+        return self.text().split("\n", 4)[4]
+
+    def saved(self):
+        path = self.state / "offers.json"
+        return json.loads(path.read_text()) if path.exists() else {}
+
+    def bars(self, *ids):
+        (self.stub_data / "get_bar_config.json").write_text(json.dumps(list(ids)))
+
+    def ctl_tty(self, *args, answers):
+        """Run the tool with a pseudo-terminal as its standard input, the answers already typed."""
+        main, side = pty.openpty()
+        try:
+            os.write(main, answers.encode())
+            return subprocess.run(self.argv(*args), stdin=side, capture_output=True, text=True, env=self.env(),
+                                  timeout=60)
+        finally:
+            os.close(side)
+            os.close(main)
