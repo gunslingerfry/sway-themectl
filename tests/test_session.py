@@ -71,7 +71,7 @@ class OtherBarTests(SessionCase):
     def test_other_shapes_layers_and_the_themes_own_surfaces_are_not(self):
         self.assertEqual(self.other_bars(((0, 0, 1920, 1080), [
             surface("wallpaper", (0, 0, 1920, 1080), layer="bottom"), surface("popup", (800, 0, 300, 200)),
-            surface("short", (0, 0, 900, 30)), surface("thick", (0, 0, 1920, 200)), surface("floating", (0, 10, 1920, 30)),
+            surface("short", (0, 0, 900, 30)), surface("thick", (0, 0, 1920, 200)), surface("midway", (0, 500, 1920, 30)), surface("swaynag", TOP),
             surface("lockish", TOP, layer="overlay"), surface("backdrop", TOP, layer="background"),
             surface("gamma-bar", TOP)])), [])
 
@@ -79,6 +79,11 @@ class OtherBarTests(SessionCase):
         lines = self.other_bars(((0, 0, 1920, 1080), []), ((1920, 0, 2560, 1440), [
             surface("absolute", (1920, 0, 2560, 40)), surface("relative", (0, 1400, 2560, 40))]))
         self.assertEqual(lines, ["another bar: absolute, along the top edge", "another bar: relative, along the bottom edge"])
+
+    def test_a_bar_pushed_in_from_the_edge_by_the_themes_own_frame_is_still_a_bar(self):
+        # As sway reported waybar under a frame that reserves a 192 px sidebar and a 28 px top bar.
+        lines = self.other_bars(((0, 0, 1920, 1080), [surface("waybar", (192, 28, 1728, 30), layer="bottom")]))
+        self.assertEqual(lines, ["another bar: waybar, along the top edge"])
 
     def test_an_absolute_extent_on_a_screen_far_from_the_origin_gets_its_own_edge(self):
         # Read as relative, these would lie off the screen and pass for strips along its far edges.

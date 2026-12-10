@@ -1798,18 +1798,20 @@ def _number(value: Any) -> bool:
 def strip_edge(x: float, y: float, w: float, h: float, width: float, height: float) -> str:
     """The edge of a `width` x `height` screen along which a surface at x, y (relative to the screen),
     `w` wide and `h` high, lies as a bar: at least half the screen long, at most 15% of it thick, and
-    touching that edge. "" for any other shape, and for one that does not lie on the screen."""
+    within a fifth of the screen of that edge. It need not touch the edge: a second bar sits inside
+    whatever the theme's own frame reserves there. "" for any other shape, and for one that does not
+    lie on the screen."""
     if x < 0 or y < 0 or x + w > width or y + h > height:
         return ""
     if w >= width / 2 and h <= height * 0.15:
-        if y <= 0:
+        if y <= height * 0.2:
             return "top"
-        if y + h >= height:
+        if y + h >= height * 0.8:
             return "bottom"
     if h >= height / 2 and w <= width * 0.15:
-        if x <= 0:
+        if x <= width * 0.2:
             return "left"
-        if x + w >= width:
+        if x + w >= width * 0.8:
             return "right"
     return ""
 
@@ -1830,7 +1832,8 @@ def other_bars(theme: Theme) -> list[OtherBar]:
                 continue
             name, layer, extent = surface.get("namespace"), surface.get("layer"), surface.get("extent")
             layer = LAYERS.get(layer, layer) if isinstance(layer, int) else layer
-            if not (isinstance(name, str) and layer in ("top", "bottom") and not theme.manifest.frame.owns(name)
+            if not (isinstance(name, str) and layer in ("top", "bottom") and name != "swaynag"   # the tool's own warning
+                    and not theme.manifest.frame.owns(name)
                     and isinstance(extent, dict) and all(_number(extent.get(key)) for key in ("x", "y", "width", "height"))):
                 continue
             size = (extent["width"], extent["height"], rect["width"], rect["height"])
