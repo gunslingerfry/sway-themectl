@@ -6,7 +6,7 @@ import os
 import textwrap
 import unittest
 
-from fixture import LAUNCHER_OFF, LAUNCHER_ON, NOTIFY, NOTIFY_OFF, TOOL, SwayFileCase
+from fixture import LAUNCHER_OFF, LAUNCHER_ON, NOTIFY, NOTIFY_OFF, SET, TOOL, SwayFileCase
 
 FILE = "~/.config/sway/config.d/zz-sway-themectl.conf"
 OLD = "~/.config/sway/config.d/sway-themectl.conf"
@@ -290,6 +290,22 @@ class OldFileTests(SwayFileCase):
         self.ctl("apply", "alpha")
         self.assertIn(f"exec {TOOL} start", self.old.read_text())
         self.assertFalse(self.target.exists())
+
+    def test_apply_keeps_an_old_files_include_lines_while_the_theme_has_those_files(self):
+        self.old_file()
+        manifest = self.themes / SET / "alpha/theme.toml"      # the set renamed its [sway] files and kept the old names
+        manifest.write_text(manifest.read_text().replace('"sway/vars.conf"', '"sway/names.conf"')
+                            .replace('"sway/theme.conf"', '"sway/look.conf"'))
+        for name in ("names", "look"):
+            self.write(self.themes / SET / f"alpha/sway/{name}.conf", "# new\n")
+        self.ctl("apply", "alpha")
+        self.assertIn(LOOK, self.old.read_text())
+        self.assertIn(f"exec {TOOL} start", self.old.read_text())
+        (self.themes / SET / "alpha/sway/theme.conf").unlink()   # and no longer keeps one of them
+        self.ctl("apply", "alpha")
+        self.assertNotIn("sway/theme.conf", self.old.read_text())
+        self.assertIn("include ~/.config/themes/active/sway/names.conf\ninclude ~/.config/themes/active/sway/look.conf\n",
+                      self.old.read_text())
 
     def test_remove_takes_off_an_old_file_too(self):
         self.old_file()

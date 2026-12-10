@@ -133,6 +133,18 @@ class OfferedProcessTests(SwayFileCase):
         self.ctl("start")
         self.assertEqual(self.pids("b"), set())
 
+    def test_start_brings_theme_json_in_step_with_a_file_edited_by_hand(self):
+        self.gamma()
+        self.ctl("setup", "gamma", "--on", "notifications")
+        self.target.write_text(self.text().replace("\nset $sway_themectl_notifications on", "\n#set $sway_themectl_notifications on"))
+        self.assertEqual(self.offers_json()["notifications"], True)
+        self.ctl("start")
+        self.assertEqual(self.offers_json(), {"launcher": False, "notifications": False})
+        self.target.write_text(self.text().replace("\n#set $sway_themectl_notifications on", "\nset $sway_themectl_notifications on"))
+        self.ctl("start")
+        self.assertEqual(self.offers_json(), {"launcher": False, "notifications": True})
+        self.assertEqual(len(self.pids("b")), 1)
+
     def test_setup_without_apply_still_updates_theme_json(self):
         self.gamma()
         self.ctl("setup", "gamma")

@@ -35,7 +35,7 @@ sway-themectl never edits your own configuration. Your configuration reads the a
 sway-themectl setup dawn
 ```
 
-`setup` writes one file of the tool's own, `~/.config/sway/config.d/zz-sway-themectl.conf`, and switches to the theme. sway reads the file last, so what it says wins. It includes the theme's sway files through `active`, starts the theme's programs, hides sway's own bar when the theme draws its own, and ends with what the theme offers, such as a launcher key, each turned off. Turn an offer on by removing the `#` from its lines, or by answering yes when `setup` asks. A switch rewrites the file and keeps what you turned on. `sway-themectl setup --remove` deletes it.
+`setup` writes one file of the tool's own, `~/.config/sway/config.d/zz-sway-themectl.conf`, and switches to the theme. sway reads the file last, so what it says wins. It includes the theme's sway files through `active`, starts the theme's programs, hides sway's own bar when the theme draws its own, and ends with what the theme offers, such as a launcher key, each turned off. Turn an offer on by answering yes when `setup` asks, with `setup --on <name>`, or by removing the `#` from its lines and applying the theme again. A switch rewrites the file and keeps what you turned on. `sway-themectl setup --remove` deletes it.
 
 Your configuration has to take that directory in, as many do with a last line like `include ~/.config/sway/config.d/*`. When it does not, or when it already names a file under `~/.config/themes/active/`, `setup` writes nothing and says what to do. A line of your own above that `include` cannot use the theme's variables; if yours does, add the lines by hand instead.
 

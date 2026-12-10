@@ -1448,11 +1448,13 @@ def _start_line(ctx: Context) -> str:
     return f"exec {word} start"
 
 
-def sway_include_text(ctx: Context, theme: Theme) -> str:
-    """What the include file of a release before 0.3.0 holds for `theme`: a line for each of its [sway]
-    files, through `active`, and the start line. `apply` keeps such a file up to date."""
-    lines = [f"include {ctx.tilde(ctx.active_link)}/{rel}" for rel in (theme.manifest.sway_vars, theme.manifest.sway_theme)
-             if rel]
+def sway_include_text(ctx: Context, theme: Theme, kept: Sequence[str] = ()) -> str:
+    """What the include file of a release before 0.3.0 holds for `theme`: the include lines in `kept` or,
+    without any, a line for each of its [sway] files through `active` (fx only under swayfx); then the
+    start line. `apply` keeps such a file up to date."""
+    manifest = theme.manifest
+    rels = (manifest.sway_vars, manifest.sway_theme, manifest.sway_fx if manifest.sway_fx and is_swayfx() else "")
+    lines = list(kept) or [f"include {ctx.tilde(ctx.active_link)}/{rel}" for rel in rels if rel]
     if not lines:
         raise ToolError(f"theme '{theme.qualified}' has no [sway] files to include")
     return (f"# Written by `{PROG} include`. It makes sway follow the active theme, and start its programs.\n"
@@ -1465,7 +1467,7 @@ def sway_include_text(ctx: Context, theme: Theme) -> str:
 
 SWAY_FILE_HEADER = (
     f"# {PROG}'s own file. sway reads it last, so what it says wins. Add no lines of your own here.",
-    "# Each offer at the end starts off. Turn one on by removing the # from its lines.",
+    "# Each offer at the end starts off. Turn one on by removing the # from its lines, then apply the theme again.",
     f"# {PROG} rewrites this file when the theme changes; it keeps each offer that is on, and any key you changed.",
     f"# To take the file off: {PROG} setup --remove",
 )
@@ -1795,31 +1797,44 @@ def _number(value: Any) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool)
 
 
-def strip_edge(x: float, y: float, w: float, h: float, width: float, height: float) -> str:
+def strip_edge(x: float, y: float, w: float, h: float, width: float, height: float,
+               inset: tuple[float, float, float, float] = (0, 0, 0, 0)) -> str:
     """The edge of a `width` x `height` screen along which a surface at x, y (relative to the screen),
     `w` wide and `h` high, lies as a bar: at least half the screen long, at most 15% of it thick, and
-    within a fifth of the screen of that edge. It need not touch the edge: a second bar sits inside
-    whatever the theme's own frame reserves there. "" for any other shape, and for one that does not
-    lie on the screen."""
+    touching that edge, or lying against what `inset` (left, top, right, bottom) says other bars hold of
+    it. "" for any other shape, and for one that does not lie on the screen."""
     if x < 0 or y < 0 or x + w > width or y + h > height:
         return ""
+    left, top, right, bottom = inset
     if w >= width / 2 and h <= height * 0.15:
-        if y <= height * 0.2:
+        if y in (0, top):
             return "top"
-        if y + h >= height * 0.8:
+        if y + h in (height, height - bottom):
             return "bottom"
     if h >= height / 2 and w <= width * 0.15:
-        if x <= width * 0.2:
+        if x in (0, left):
             return "left"
-        if x + w >= width * 0.8:
+        if x + w in (width, width - right):
             return "right"
     return ""
+
+
+def _strip(extent: dict[str, float], rect: dict[str, float],
+           inset: tuple[float, float, float, float] = (0, 0, 0, 0)) -> tuple[str, float, float]:
+    """The edge a surface lies along as a bar (`strip_edge`), and its x and y on its screen. Its extent
+    is taken as relative to the screen and, failing that, as absolute. ("", 0, 0) when it is no bar."""
+    size = (extent["width"], extent["height"], rect["width"], rect["height"])
+    for x, y in ((extent["x"], extent["y"]), (extent["x"] - rect["x"], extent["y"] - rect["y"])):
+        edge = strip_edge(x, y, *size, inset)
+        if edge:
+            return edge, x, y
+    return "", 0, 0
 
 
 def other_bars(theme: Theme) -> list[OtherBar]:
     """The layer surfaces sway reports (`swaymsg -t get_outputs`) that are another bar: on the top or
     bottom layer, named by none of the theme's [frame] surfaces, and strips along an edge of their
-    screen. A surface's extent is taken as relative to its screen and, failing that, as absolute."""
+    screen, or against the theme's own bar there, which pushes a second bar inwards."""
     outputs = swaymsg_json("get_outputs")
     found: list[OtherBar] = []
     for output in outputs if isinstance(outputs, list) else ():
@@ -1827,18 +1842,33 @@ def other_bars(theme: Theme) -> list[OtherBar]:
         if not (isinstance(rect, dict) and all(_number(rect.get(key)) for key in ("x", "y", "width", "height"))
                 and rect["width"] > 0 and rect["height"] > 0):
             continue
+        own: list[dict[str, float]] = []
+        others: list[tuple[str, dict[str, float]]] = []
         for surface in output.get("layer_shell_surfaces") or ():
             if not isinstance(surface, dict):
                 continue
             name, layer, extent = surface.get("namespace"), surface.get("layer"), surface.get("extent")
             layer = LAYERS.get(layer, layer) if isinstance(layer, int) else layer
-            if not (isinstance(name, str) and layer in ("top", "bottom") and name != "swaynag"   # the tool's own warning
-                    and not theme.manifest.frame.owns(name)
-                    and isinstance(extent, dict) and all(_number(extent.get(key)) for key in ("x", "y", "width", "height"))):
+            if not (isinstance(name, str) and isinstance(extent, dict)
+                    and all(_number(extent.get(key)) for key in ("x", "y", "width", "height"))):
                 continue
-            size = (extent["width"], extent["height"], rect["width"], rect["height"])
-            edge = (strip_edge(extent["x"], extent["y"], *size)
-                    or strip_edge(extent["x"] - rect["x"], extent["y"] - rect["y"], *size))
+            if theme.manifest.frame.owns(name):
+                own.append(extent)
+            elif layer in ("top", "bottom") and name != "swaynag":   # swaynag: the tool's own warning
+                others.append((name, extent))
+        left = top = right = bottom = 0.0
+        for extent in own:
+            edge, x, y = _strip(extent, rect)
+            if edge == "top":
+                top = max(top, y + extent["height"])
+            elif edge == "bottom":
+                bottom = max(bottom, rect["height"] - y)
+            elif edge == "left":
+                left = max(left, x + extent["width"])
+            elif edge == "right":
+                right = max(right, rect["width"] - x)
+        for name, extent in others:
+            edge = _strip(extent, rect, (left, top, right, bottom))[0]
             if edge and OtherBar(name, edge) not in found:
                 found.append(OtherBar(name, edge))
     return found
@@ -2249,7 +2279,16 @@ class ApplyRun:
         key = self.ctx.tilde(target)
         if key not in self.ledger.copies or self.ledger.owner(key, target) != "ours":
             return
-        text = sway_include_text(self.ctx, self.theme)
+        # Its include lines stay while this theme still has each file they name: a set that renamed its
+        # [sway] files may keep the old names for a configuration hooked in the old way.
+        prefix = f"include {self.ctx.tilde(self.ctx.active_link)}/"
+        try:
+            kept = [line for line in target.read_text().splitlines() if line.startswith(prefix)]
+        except OSError:
+            return
+        if not all(self.theme.resolve(line[len(prefix):]) for line in kept):
+            kept = []
+        text = sway_include_text(self.ctx, self.theme, kept)
         digest = hashlib.sha256(text.encode()).hexdigest()
         if digest == self.ledger.copies[key]:
             return
@@ -2911,6 +2950,7 @@ def _active_runner(ctx: Context, gated: bool = True) -> Processes:
 
 def cmd_start(ctx: Context, args: argparse.Namespace) -> int:
     runner = _active_runner(ctx)
+    refresh_offers(ctx, runner.theme)     # before the frame starts: it reads them
     runner.start_missing()
     start_checks(ctx, runner)
     return 0
@@ -3059,6 +3099,21 @@ def write_theme_json(ctx: Context, theme: Theme) -> Path:
         data["offers"] = offer_states(ctx, theme)               # for a frame; templates never see it
     write_atomic(out, json.dumps(data, indent=2) + "\n")
     return out
+
+
+def refresh_offers(ctx: Context, theme: Theme) -> None:
+    """Bring `offers` in an already built generated/theme.json in step with the tool's sway file, which the
+    person may have edited since the build. Nothing else in the file changes."""
+    out = theme_json_path(theme)
+    if not theme.manifest.offers or not out.is_file():
+        return
+    try:
+        data = json.loads(out.read_text())
+    except (OSError, json.JSONDecodeError):
+        return
+    states = offer_states(ctx, theme)
+    if isinstance(data, dict) and data.get("offers") != states:
+        write_atomic(out, json.dumps({**data, "offers": states}, indent=2) + "\n")
 
 
 def build_theme(ctx: Context, theme: Theme) -> list[Path]:
