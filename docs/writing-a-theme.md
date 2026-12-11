@@ -33,6 +33,7 @@ fx = "sway/fx.conf"              # lines only the swayfx compositor understands
 [frame]
 bar = true                       # the theme draws its own bar
 surfaces = ["dawn-*"]            # names of its own layer surfaces
+taken = ["dawn-frame", "taken"]  # optional: prints what other programs have reserved of each screen
 
 [[offer]]                        # something the person turns on, or not
 name = "launcher"
@@ -67,7 +68,7 @@ post = [["rsvg-convert", "-o", "generated/wallpaper.png", "generated/wallpaper.s
 ```
 
 - `[sway]`: `vars` and `theme` are paths inside the theme, and `apply` checks that they exist. The tool does not copy them anywhere. Your sway configuration includes them through `active`. `fx` is included only when the compositor is swayfx, and only by the file `setup` writes.
-- `[frame]`: `bar = true` says the theme draws its own bar, so the file `setup` writes hides sway's own. `surfaces` are shell patterns that name the theme's own layer surfaces; any other bar along a screen edge gets a warning. See [The theme's sway file](how-it-works.md#the-themes-sway-file).
+- `[frame]`: `bar = true` says the theme draws its own bar, so the file `setup` writes hides sway's own. `surfaces` are shell patterns that name the theme's own layer surfaces; any other bar along a screen edge gets a warning. `taken` is a command for where sway cannot name one: it prints a JSON list of `{"screen", "width", "height"}`, the pixels of each screen that programs other than the theme have reserved. See [The theme's sway file](how-it-works.md#the-themes-sway-file).
 - `[[offer]]` is something the theme offers and the person turns on: `sway` lines, a `process`, or both. `name` follows the rules of other names, `about` is one line that says what it does, and `note` holds more comment lines. The file `setup` writes holds each offer commented out. `process` names a `[[process]]` that then runs only while the offer is on. `bus_name`, which needs `process`, is the session bus name that process must own, such as `org.freedesktop.Notifications`; the file then lists what else on the machine claims it.
 - `[[link]]` makes `dest` a symlink into the theme. `[[copy]]` makes `dest` a copy of the file `src`. `src` is relative to the theme and may not leave it. `dest` starts with `~/` or `/`, and must be inside your home directory.
 - `[[aside]]` names a file or a directory in your home directory that the theme cannot work beside, such as a file that makes a program ignore the configuration the theme links next to it. `apply` renames it to `<path>.bak`, exactly as it makes room at a destination, and `rollback` renames it back. So does an apply of a theme that does not name it. `note` says why. `check` shows whether it is in the way.

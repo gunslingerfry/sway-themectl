@@ -55,6 +55,8 @@ SWAY_FILE = f"config.d/zz-{PROG}.conf"    # under ~/.config/sway: the theme's sw
 HEALTH_TIMEOUT_S = 3.0
 HEALTH_POLL_S = 0.1
 CHECK_DELAYS_S = (3.0, 20.0)   # after `start`, when its detached child looks for another bar or a bus name taken
+TAKEN_TIMEOUT_S = 3.0          # for a theme's [frame] `taken` command
+TAKEN_WAITS_S = (0.5, 1.0, 1.5)    # before asking it again, when an apply has just started the frame that answers it
 TEST_TIMEOUT_S = 10.0
 ACTIVE = "active"
 TOKENS = "tokens.json"
@@ -338,6 +340,7 @@ class Frame:
     """[frame]: what the theme draws itself. None is a key the manifest leaves out, so that `extends` merges key by key."""
     bar: bool | None = None
     surfaces: tuple[str, ...] | None = None    # shell patterns naming the theme's own layer surfaces
+    taken: tuple[str, ...] | None = None       # a command that tells what others have reserved of each screen
 
     @property
     def draws_bar(self) -> bool:
@@ -520,14 +523,14 @@ def _text_lines(table: dict, key: str, where: str) -> tuple[str, ...]:
 
 
 def _parse_frame(raw: Any, where: str) -> Frame:
-    table = _table(raw, ("bar", "surfaces"), where)
+    table = _table(raw, ("bar", "surfaces", "taken"), where)
     bar = table.get("bar")
     if bar is not None and not isinstance(bar, bool):
         raise ToolError(f"{where}: 'bar' must be true or false")
     surfaces = _text_lines(table, "surfaces", where) if "surfaces" in table else None
     if surfaces is not None and not all(surfaces):
         raise ToolError(f"{where}: 'surfaces' must not hold an empty name")
-    return Frame(bar, surfaces)
+    return Frame(bar, surfaces, _argv(table, "taken", where) if "taken" in table else None)
 
 
 def _parse_offer(row: Any, where: str) -> Offer:
@@ -663,7 +666,8 @@ def merge_manifests(parent: Manifest, child: Manifest) -> Manifest:
         sddm_theme=child.sddm_theme or parent.sddm_theme,
         build_post=child.build_post or parent.build_post,
         frame=Frame(parent.frame.bar if child.frame.bar is None else child.frame.bar,
-                    parent.frame.surfaces if child.frame.surfaces is None else child.frame.surfaces),
+                    parent.frame.surfaces if child.frame.surfaces is None else child.frame.surfaces,
+                    parent.frame.taken if child.frame.taken is None else child.frame.taken),
         offers=_merge_by(parent.offers, child.offers, lambda o: o.name),
     )
 
@@ -1789,8 +1793,8 @@ LAYERS = {0: "background", 1: "bottom", 2: "top", 3: "overlay"}   # as a number,
 
 @dataclasses.dataclass(frozen=True)
 class OtherBar:
-    name: str
-    edge: str   # top, bottom, left, or right
+    key: str    # the same for the same bar each time it is seen
+    text: str   # as a message names it
 
 
 def _number(value: Any) -> bool:
@@ -1831,10 +1835,11 @@ def _strip(extent: dict[str, float], rect: dict[str, float],
     return "", 0, 0
 
 
-def other_bars(theme: Theme) -> list[OtherBar]:
+def listed_bars(theme: Theme) -> list[OtherBar]:
     """The layer surfaces sway reports (`swaymsg -t get_outputs`) that are another bar: on the top or
     bottom layer, named by none of the theme's [frame] surfaces, and strips along an edge of their
-    screen, or against the theme's own bar there, which pushes a second bar inwards."""
+    screen, or against the theme's own bar there, which pushes a second bar inwards. Stock sway
+    reports no layer surfaces; swayfx does."""
     outputs = swaymsg_json("get_outputs")
     found: list[OtherBar] = []
     for output in outputs if isinstance(outputs, list) else ():
@@ -1869,9 +1874,69 @@ def other_bars(theme: Theme) -> list[OtherBar]:
                 right = max(right, rect["width"] - x)
         for name, extent in others:
             edge = _strip(extent, rect, (left, top, right, bottom))[0]
-            if edge and OtherBar(name, edge) not in found:
-                found.append(OtherBar(name, edge))
+            bar = OtherBar(name, f"{name}, along the {edge} edge")
+            if edge and bar not in found:
+                found.append(bar)
     return found
+
+
+def taken_bars(theme: Theme) -> list[OtherBar] | None:
+    """Other bars by the space they take, as the theme's [frame] `taken` command tells it: a JSON list of
+    {"screen", "width", "height"}, the pixels of each screen's width and height that programs other
+    than the theme have reserved. None when the theme names no such command or it gives no answer
+    yet; a command that hangs is not worth asking again, and counts as nothing taken."""
+    argv = theme.manifest.frame.taken
+    if not argv:
+        return None
+    try:
+        result = run_tool(argv, timeout=TAKEN_TIMEOUT_S)
+        rows = json.loads(result.stdout) if result.returncode == 0 else None
+    except subprocess.TimeoutExpired:
+        return []
+    except (ToolError, json.JSONDecodeError):
+        return None
+    if not isinstance(rows, list):
+        return None
+    found = []
+    for row in rows:
+        screen = row.get("screen") if isinstance(row, dict) else None
+        if not (isinstance(screen, str) and BAR_ID_RE.match(screen)):
+            continue
+        for side in ("height", "width"):
+            pixels = row.get(side)
+            if _number(pixels) and pixels >= 1:
+                found.append(OtherBar(f"taken:{screen}:{side}", f"it takes {round(pixels)} px of the {side} of {screen}"))
+    return found
+
+
+def swaynag_showing() -> bool:
+    """Whether a swaynag of this sway session is up: it reserves space as a bar does."""
+    mine = f"SWAYSOCK={os.environ.get('SWAYSOCK', '')}".encode()
+    for comm in Path("/proc").glob("[0-9]*/comm"):
+        try:
+            if comm.read_text().strip() == "swaynag" and mine in (comm.parent / "environ").read_bytes().split(b"\0"):
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def other_bars(theme: Theme, waits: Sequence[float] = ()) -> list[OtherBar] | None:
+    """The other bars showing now: by name where sway lists its layer surfaces (`listed_bars`), and
+    where that names none, by the space taken (`taken_bars`). None when the space could not be told:
+    a swaynag of the session is up and would be counted. With `waits`, a `taken` command that gives
+    no answer is asked again after each."""
+    listed = listed_bars(theme)
+    if listed or not theme.manifest.frame.taken:
+        return listed
+    if swaynag_showing():
+        return None
+    for wait in (0.0, *waits):
+        time.sleep(wait)
+        taken = taken_bars(theme)
+        if taken is not None:
+            return taken
+    return []
 
 
 def bus_owner(bus_name: str) -> tuple[int, str] | None:
@@ -1896,8 +1961,8 @@ def start_warnings(ctx: Context, runner: Processes) -> list[tuple[str, str]]:
     theme = runner.theme
     warnings = []
     if theme.manifest.frame.draws_bar:
-        warnings += [(f"bar:{bar.name}", f"Another bar is showing beside the theme's: {bar.name}, along the {bar.edge} edge.")
-                     for bar in other_bars(theme)]
+        warnings += [(f"bar:{bar.key}", f"Another bar is showing beside the theme's: {bar.text}.")
+                     for bar in other_bars(theme, TAKEN_WAITS_S) or ()]
     states = offer_states(ctx, theme)
     processes = {proc.name: proc for proc in theme.manifest.processes}
     for offer in theme.manifest.offers:
@@ -2087,10 +2152,14 @@ class ApplyRun:
                 runner.reload(proc)
 
     def report_other_bars(self) -> None:
-        """With the tool's sway file and a theme that draws its own bar, say which other bars sway shows now."""
+        """With the tool's sway file and a theme that draws its own bar, say which other bars show now. A frame
+        this apply has just started is given a moment to answer."""
         if self.theme.manifest.frame.draws_bar and read_own_sway_file(self.ctx, self.ledger) is not None:
-            for bar in other_bars(self.theme):
-                self.log.info("bar.other", f"another bar: {bar.name}, along the {bar.edge} edge", name=bar.name)
+            bars = other_bars(self.theme, TAKEN_WAITS_S if self.started and not self.dry else ())
+            if bars is None:
+                self.log.info("bar.unknown", "other bars: not looked for while a swaynag warning is up")
+            for bar in bars or ():
+                self.log.info("bar.other", f"another bar: {bar.text}", name=bar.key)
 
     # -- preflight -----------------------------------------------------------
 

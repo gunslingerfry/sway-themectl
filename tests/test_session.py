@@ -2,10 +2,12 @@
 warnings `start` shows from a detached child, and the lines apply prints about them."""
 
 import json
+import subprocess
 import time
 import unittest
+from pathlib import Path
 
-from fixture import SwayFileCase
+from fixture import FRAME, SwayFileCase
 
 BUS = "org.freedesktop.Notifications"
 TOP = (0, 0, 1920, 30)
@@ -55,6 +57,108 @@ class SessionCase(SwayFileCase):
         return self.ctl("start", SWAYSOCK=env.pop("SWAYSOCK", "sandbox"), SWAY_THEMECTL_CHECK_DELAYS="0,0", **env)
 
 
+class TakenTests(SessionCase):
+    """A theme whose [frame] names a `taken` command: what other programs have reserved of each screen."""
+    THIRTY = [{"screen": "OUT-0", "width": 0, "height": 30}]
+
+    def setUp(self):
+        super().setUp()
+        self.gamma(frame=FRAME + 'taken = ["frame_taken"]\n')
+        self.ctl("setup", "gamma", "--no-apply")
+
+    def taken(self, answer):
+        (self.stub_data / "taken.json").write_text(answer if isinstance(answer, str) else json.dumps(answer))
+
+    def lines(self, **env):
+        out = self.ctl("apply", "gamma", SWAYSOCK="sandbox", **env).stdout
+        return [line for line in out.splitlines() if line.startswith("another bar: ")]
+
+    def test_where_sway_lists_no_surfaces_the_frame_says_what_is_taken(self):
+        (self.stub_data / "get_outputs.json").write_text(json.dumps([{"name": "OUT-0", "rect": {"x": 0, "y": 0, "width": 1920, "height": 1080}}]))
+        self.taken(self.THIRTY + [{"screen": "OUT-1", "width": 40.4, "height": 0.4}])
+        self.assertEqual(self.lines(), ["another bar: it takes 30 px of the height of OUT-0",
+                                        "another bar: it takes 40 px of the width of OUT-1"])
+
+    def test_a_bar_sway_names_is_told_by_name_alone(self):
+        self.taken(self.THIRTY)
+        self.assertEqual(self.other_bars(((0, 0, 1920, 1080), [surface("waybar", TOP)])), ["another bar: waybar, along the top edge"])
+
+    def test_surfaces_listed_with_no_bar_among_them_leave_it_to_the_frame(self):
+        self.taken(self.THIRTY)
+        self.assertEqual(self.other_bars(((0, 0, 1920, 1080), [surface("menu", TOP, layer="overlay"), surface("gamma-bar", TOP)])),
+                         ["another bar: it takes 30 px of the height of OUT-0"])
+
+    def test_no_answer_a_bad_answer_or_nothing_taken_says_nothing(self):
+        self.ctl("apply", "gamma", SWAYSOCK="sandbox")      # the processes start here: later applies ask once
+        answers = ("", "not json", "{}", "[7]", [{"screen": "OUT 0; rm", "height": 30}], [{"height": 30}],
+                   [{"screen": "OUT-0", "width": 0, "height": 0}], [{"screen": "OUT-0", "height": "30"}], [{"screen": "OUT-0", "height": True}])
+        for answer in answers:
+            with self.subTest(answer=answer):
+                self.taken(answer)
+                self.assertEqual(self.lines(), [])
+        (self.stub_data / "taken.json").unlink()            # the command fails
+        self.assertEqual(self.lines(), [])
+
+    def test_a_frame_this_apply_started_is_asked_again_and_one_already_running_only_once(self):
+        self.taken(self.THIRTY)
+        self.assertEqual(self.lines(STUB_TAKEN_SKIP="1"), ["another bar: it takes 30 px of the height of OUT-0"])
+        (self.stub_data / "taken.calls").unlink()
+        self.assertEqual(self.lines(STUB_TAKEN_SKIP="1"), [])
+        self.assertEqual((self.stub_data / "taken.calls").read_text().strip(), "1")
+
+    def test_a_swaynag_of_this_session_is_not_counted_as_a_bar(self):
+        self.taken(self.THIRTY)
+        nag = self.root / "nag/swaynag"                     # a program of that name, as the kernel tells it
+        self.write(nag, "#!/bin/sh\nsleep 60\n")
+        nag.chmod(0o755)
+        for sock, expected in (("elsewhere", ["another bar: it takes 30 px of the height of OUT-0"]), ("sandbox", [])):
+            with self.subTest(sock=sock):
+                showing = subprocess.Popen([str(nag)], env={"PATH": "/usr/bin:/bin", "SWAYSOCK": sock}, start_new_session=True)
+                self.addCleanup(showing.wait)
+                self.addCleanup(showing.kill)
+                deadline = time.monotonic() + 5
+                while "swaynag" not in Path(f"/proc/{showing.pid}/comm").read_text() and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                out = self.ctl("apply", "gamma", SWAYSOCK="sandbox").stdout
+                self.assertEqual([line for line in out.splitlines() if line.startswith("another bar: ")], expected)
+                self.assertEqual("other bars: not looked for while a swaynag warning is up" in out, not expected)
+                showing.kill()
+
+    def test_a_command_that_hangs_is_asked_once_and_says_nothing(self):
+        self.taken(self.THIRTY)
+        started = time.monotonic()
+        self.assertEqual(self.lines(STUB_TAKEN_SLEEP="30"), [])      # this apply starts the processes, so it would ask again
+        self.assertLess(time.monotonic() - started, 20)
+        self.assertEqual((self.stub_data / "taken.calls").read_text().strip(), "1")
+
+    def test_a_theme_that_extends_another_asks_its_parents_command(self):
+        self.make_child("delta", parent="gamma")
+        self.taken(self.THIRTY)
+        out = self.ctl("apply", "delta", SWAYSOCK="sandbox").stdout
+        self.assertIn("another bar: it takes 30 px of the height of OUT-0", out)
+
+    def test_a_theme_that_draws_no_bar_never_asks(self):
+        manifest = self.themes / "demo/gamma/theme.toml"
+        manifest.write_text(manifest.read_text().replace("bar = true", "bar = false"))
+        self.taken(self.THIRTY)
+        self.assertEqual(self.lines(), [])
+        self.assertFalse((self.stub_data / "taken.calls").exists())
+
+    def test_start_warns_of_what_is_taken_once_per_login(self):
+        self.ctl("apply", "gamma", SWAYSOCK="sandbox")
+        self.taken(self.THIRTY)
+        for done in (1, 2):
+            self.start()
+            self.checks_done(done)
+        told = [call for call in self.nags() if "Another bar is showing beside the theme's: it takes 30 px of the height of OUT-0." in call]
+        self.assertEqual(len(told), 1)
+
+    def test_a_taken_command_must_be_a_list_of_strings(self):
+        manifest = self.themes / "demo/gamma/theme.toml"
+        manifest.write_text(manifest.read_text().replace('taken = ["frame_taken"]', 'taken = "frame_taken"'))
+        self.assertIn("'taken' must be a non-empty list of strings", self.ctl("check", "gamma", expect=1).stderr)
+
+
 class OtherBarTests(SessionCase):
     def setUp(self):
         super().setUp()
@@ -102,6 +206,7 @@ class OtherBarTests(SessionCase):
         self.assertEqual(lines, ["another bar: upper, along the top edge", "another bar: lefthand, along the left edge"])
 
     def test_without_sway_or_without_the_tools_file_nothing_is_looked_for(self):
+        # (TakenTests below covers a theme whose frame says what is taken.)
         self.outputs(((0, 0, 1920, 1080), [surface("waybar", TOP)]))
         self.assertNotIn("another bar", self.ctl("apply", "gamma").stdout)
         self.ctl("setup", "--remove")

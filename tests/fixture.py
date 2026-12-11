@@ -28,7 +28,9 @@ BASIC_TOOLS = ("sh", "cat", "env", "mkdir", "readlink", "sleep", "touch", "true"
 SET = "demo"
 STATE = ".local/state/sway-themectl"
 
-STUB_HEADER = '{ printf \'%s\' "${0##*/}"; for a in "$@"; do printf \'|%s\' "$a"; done; printf \'\\n\'; } >> "$STUB_LOG"\n'
+# Each call is logged as one line, name|arg|arg, in one write: stand-ins that run at the same time
+# (a swaynag the tool does not wait for, and the next thing it asks) must not cut into each other's lines.
+STUB_HEADER = 'stub_line=${0##*/}; for a in "$@"; do stub_line="$stub_line|$a"; done; printf \'%s\\n\' "$stub_line" >> "$STUB_LOG"\n'
 STUB_BODIES = {
     "sway": '[ "$1" = --version ] && { echo "${STUB_SWAY_VERSION:-sway version 1.10}"; exit 0; }\n'
             'printf \'sway-check|HOME=%s|active=%s|vars=%s\\n\' "$HOME" "$(readlink "$HOME/.config/themes/active")" '
@@ -49,10 +51,16 @@ STUB_BODIES = {
                'cat "$STUB_DATA/$a.json" 2>/dev/null || echo "[]" ;; esac; done\n',
     # `busctl --user status <name>`: $STUB_DATA/busctl-<name>, or no owner.
     "busctl": 'cat "$STUB_DATA/busctl-$3" 2>/dev/null || { echo "Failed to get credentials" >&2; exit 1; }\n',
+    # A theme's [frame] `taken` command: $STUB_DATA/taken.json, or no answer; none either for its first
+    # $STUB_TAKEN_SKIP calls, as from a frame that is still starting; it hangs for $STUB_TAKEN_SLEEP seconds.
+    "frame_taken": 'n=$(cat "$STUB_DATA/taken.calls" 2>/dev/null || echo 0); echo $((n + 1)) > "$STUB_DATA/taken.calls"\n'
+                   '[ -n "$STUB_TAKEN_SLEEP" ] && exec sleep "$STUB_TAKEN_SLEEP"\n'
+                   '[ "$n" -ge "${STUB_TAKEN_SKIP:-0}" ] || exit 1\n'
+                   'cat "$STUB_DATA/taken.json" 2>/dev/null || exit 1\n',
     # `systemctl --user is-enabled <unit>`: $STUB_DATA/systemctl-<unit>, or enabled.
     "systemctl": 'cat "$STUB_DATA/systemctl-$3" 2>/dev/null || echo enabled\n',
 }
-STUB_NAMES = ("gsettings", "swaymsg", "sway", "rofi", "sudo", "swaynag", "busctl", "systemctl")
+STUB_NAMES = ("gsettings", "swaymsg", "sway", "rofi", "sudo", "swaynag", "busctl", "systemctl", "frame_taken")
 INTERFACE = "org.gnome.desktop.interface"
 
 # A theme's offers and frame, for SwayFileCase.gamma.
