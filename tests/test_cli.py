@@ -145,15 +145,15 @@ class ListAndStatusTests(ToolCase):
 
 
 class ScriptTests(ToolCase):
-    def test_the_script_is_executable_and_runs_python3_from_path_in_isolated_mode(self):
+    def test_the_script_is_executable_and_runs_the_systems_python_in_isolated_mode(self):
         self.assertTrue(os.access(TOOL, os.X_OK))
-        self.assertEqual(TOOL.read_text().splitlines()[0], "#!/usr/bin/env -S python3 -I")
+        self.assertEqual(TOOL.read_text().splitlines()[0], "#!/usr/bin/python3 -I")
 
-    @unittest.skipUnless(Path("/usr/bin/env").is_file(), "no /usr/bin/env here")
-    def test_the_script_runs_through_its_shebang_with_the_python3_on_path(self):
+    @unittest.skipUnless(Path("/usr/bin/python3").is_file(), "no /usr/bin/python3 here")
+    def test_neither_a_projects_python_nor_its_modules_reach_it(self):
         python_dir = self.root / "python"
-        python_dir.mkdir()
-        (python_dir / "python3").symlink_to(sys.executable)
+        self.write(python_dir / "python3", "#!/bin/sh\necho 'the wrong Python' >&2\nexit 1\n")
+        (python_dir / "python3").chmod(0o755)
         env = self.env(PATH=f"{python_dir}:{self.env()['PATH']}", PYTHONPATH=str(self.root / "planted"))
         self.write(self.root / "planted/json.py", "raise SystemExit('the planted module was imported')\n")
         result = subprocess.run([str(TOOL), "list"], capture_output=True, text=True, env=env,

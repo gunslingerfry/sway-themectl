@@ -1,4 +1,4 @@
-#!/usr/bin/env -S python3 -I
+#!/usr/bin/python3 -I
 """sway-themectl: switch sway desktop themes by flipping one symlink.
 
 Themes come in theme sets: ~/.config/themes/<set>/<theme>/theme.toml, with the set's templates

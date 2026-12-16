@@ -23,7 +23,7 @@ install -Dm755 bin/sway-themectl ~/.local/bin/sway-themectl
 
 Make sure `~/.local/bin` is on your `PATH`.
 
-The script's first line is `#!/usr/bin/env -S python3 -I`, so it runs the first `python3` on your `PATH`. The `-I` flag runs Python in isolated mode, so `PYTHON*` environment variables and the current directory cannot change what it imports. That matters for a command you run from a key binding, where the environment is whatever sway started with. Passing a flag this way needs an `env` that understands `-S`, as GNU coreutils 8.30 and later do. If yours does not, run the tool as `python3 -I sway-themectl`.
+The script's first line is `#!/usr/bin/python3 -I`: your distribution's Python, not the first one on your `PATH`. A version manager such as pyenv puts a project's own Python first, and in a directory that asks for an old one the tool could not start. The `-I` flag runs Python in isolated mode, so `PYTHON*` environment variables and the current directory cannot change what it imports. If your distribution's Python is older than 3.11, or is somewhere else, run the tool with the one you have: `python3.12 -I sway-themectl`.
 
 ## Hooking a theme into your configuration
 
