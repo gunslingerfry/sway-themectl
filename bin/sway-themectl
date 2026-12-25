@@ -1321,6 +1321,33 @@ def sddm_theme_before(ctx: Context, ledger: Ledger, name: str) -> str:
     return "present" if ctx.system_path(f"{SDDM_THEMES_DIR}/{name}").exists() else "absent"
 
 
+def sddm_copy_state(ctx: Context, theme: Theme, ledger: Ledger) -> str:
+    """How the system's copy of the theme's login screen compares with what the theme ships now:
+    'same', 'missing', or 'differs'; 'same' too when there is nothing the tool would copy.
+
+    The copy has one name for a theme and all its variants, so it goes on showing the last variant
+    copied until the command is run again. Files only the copy has do not count: cp leaves them.
+    """
+    name = theme.manifest.sddm_theme
+    source = sddm_source(ctx, theme)
+    if source is None or sddm_theme_before(ctx, ledger, name) == "present":
+        return "same"
+    target = ctx.system_path(f"{SDDM_THEMES_DIR}/{name}")
+    if not target.is_dir():
+        return "missing"
+    # Links are followed, as cp -L does: a merged view is made of them.
+    for current, _, filenames in os.walk(source, followlinks=True):
+        for filename in filenames:
+            shipped = Path(current) / filename
+            copied = target / shipped.relative_to(source)
+            try:
+                if not copied.is_file() or sha256_file(copied) != sha256_file(shipped):
+                    return "differs"
+            except OSError:
+                return "differs"
+    return "same"
+
+
 def system_commands(ctx: Context, theme: Theme, ledger: Ledger) -> list[str]:
     """Exact commands for the root steps that are still needed; the tool prints them and never runs them.
 
@@ -1332,7 +1359,7 @@ def system_commands(ctx: Context, theme: Theme, ledger: Ledger) -> list[str]:
         return []
     commands = []
     source = sddm_source(ctx, theme)
-    if source is not None and sddm_theme_before(ctx, ledger, name) == "absent":
+    if sddm_copy_state(ctx, theme, ledger) != "same":
         # -L: a merged view is made of symlinks.
         commands.append(f"sudo cp -rTL {shlex.quote(str(source))} {shlex.quote(f'{SDDM_THEMES_DIR}/{name}')}")
     if effective_sddm_theme(ctx) != name:
@@ -2484,8 +2511,7 @@ class ApplyRun:
         return str(theme.root(self.ctx)) if theme.uses_view else theme.qualified
 
     def _sddm_pending(self) -> bool:
-        wanted = self.theme.manifest.sddm_theme
-        return bool(wanted) and effective_sddm_theme(self.ctx) != wanted
+        return bool(system_commands(self.ctx, self.theme, self.ledger))
 
     def _remove_stale_link(self, key: str) -> None:
         """Take off a link the new theme does not declare, and put back the original it replaced.
@@ -2778,18 +2804,23 @@ def cmd_status(ctx: Context, args: argparse.Namespace) -> int:
         print(f"  {entry}")
     drift = ledger.drift(ctx)
     print("ledger drift: " + (", ".join(drift) if drift else "none"))
-    print("system: " + _system_status(ctx, theme))
+    print("system: " + _system_status(ctx, theme, ledger))
     return 0
 
 
-def _system_status(ctx: Context, theme: Theme | None) -> str:
+def _system_status(ctx: Context, theme: Theme | None, ledger: Ledger) -> str:
     wanted = theme.manifest.sddm_theme if theme else ""
     if not wanted:
         return "no pending steps"
     effective = effective_sddm_theme(ctx)
-    if effective == wanted:
+    copy = sddm_copy_state(ctx, theme, ledger)
+    if effective == wanted and copy == "same":
         return f"sddm_theme '{wanted}' in sync"
-    return f"PENDING sddm_theme '{wanted}' (effective: {effective or 'none'}); run: {PROG} apply {theme.qualified} --system"
+    why = [f"effective: {effective or 'none'}"] if effective != wanted else []
+    if copy != "same":
+        why.append(f"{SDDM_THEMES_DIR}/{wanted} is " + ("missing" if copy == "missing" else "not this theme's current one"))
+    return (f"PENDING sddm_theme '{wanted}' ({'; '.join(why)}); "
+            f"run: {PROG} apply {theme.qualified} --system --only system")
 
 
 def cmd_check(ctx: Context, args: argparse.Namespace) -> int:
