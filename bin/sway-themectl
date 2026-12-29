@@ -1071,8 +1071,9 @@ class Ledger:
     `asides` lists the places a theme's [[aside]] entries emptied; what was there is in `originals`.
     `made_dirs` lists the directories created for destinations. `gsettings` holds each key's
     value from before its first change, and `sddm_themes` whether each login screen theme
-    directory existed before its copy command was first printed. `skipped` lists the entries the
-    last apply skipped. An apply saves the ledger before each change it records.
+    directory existed before its copy command was first printed. `sddm_files` lists the files that
+    the printed copy commands put in each such directory, as [path, sha256] pairs. `skipped` lists
+    the entries the last apply skipped. An apply saves the ledger before each change it records.
     """
 
     def __init__(self, path: Path):
@@ -1091,12 +1092,13 @@ class Ledger:
         self.gsettings: dict[str, dict[str, str]] = {schema: dict(keys)
                                                      for schema, keys in data.get("gsettings", {}).items()}
         self.sddm_themes: dict[str, str] = dict(data.get("sddm_themes", {}))
+        self.sddm_files: dict[str, list[list[str]]] = dict(data.get("sddm_files", {}))   # name -> [path, sha256] pairs
         self.skipped: list[str] = list(data.get("skipped", []))
 
     def as_dict(self) -> dict[str, Any]:
         return {"copies": self.copies, "links": self.links, "originals": self.originals, "asides": self.asides,
                 "made_dirs": self.made_dirs, "gsettings": self.gsettings,
-                "sddm_themes": self.sddm_themes, "skipped": self.skipped}
+                "sddm_themes": self.sddm_themes, "sddm_files": self.sddm_files, "skipped": self.skipped}
 
     def is_empty(self) -> bool:
         return not any(self.as_dict().values())
@@ -1321,12 +1323,48 @@ def sddm_theme_before(ctx: Context, ledger: Ledger, name: str) -> str:
     return "present" if ctx.system_path(f"{SDDM_THEMES_DIR}/{name}").exists() else "absent"
 
 
+def sddm_shipped(source: Path) -> dict[str, Path]:
+    """The files of a login screen theme directory, by path within it.
+
+    Links are followed, as cp -L does: a merged view is made of them.
+    """
+    return {(Path(current) / filename).relative_to(source).as_posix(): Path(current) / filename
+            for current, _, filenames in os.walk(source, followlinks=True) for filename in filenames}
+
+
+def sddm_in_place(ctx: Context, name: str, files: Iterable[tuple[str, str]]) -> set[tuple[str, str]]:
+    """Those of `files`, (path, sha256) pairs, that the system's copy holds with that content."""
+    target = ctx.system_path(f"{SDDM_THEMES_DIR}/{name}")
+    found = set()
+    for rel, digest in files if not target.is_symlink() else ():
+        try:
+            if _is_plain_file(target / rel) and sha256_file(target / rel) == digest:
+                found.add((rel, digest))
+        except OSError:         # not readable here: not known to be the tool's
+            continue
+    return found
+
+
+def sddm_leftovers(ctx: Context, theme: Theme, ledger: Ledger) -> list[str]:
+    """Files an earlier copy command put in the system's copy that the theme does not ship, by path
+    within it: a variant's own, once another is copied over it. A file no command of this tool put
+    there, such as sddm's own theme.conf.user, is not one, nor is one that has changed since."""
+    name = theme.manifest.sddm_theme
+    source = sddm_source(ctx, theme)
+    if source is None or sddm_theme_before(ctx, ledger, name) == "present":
+        return []
+    shipped = sddm_shipped(source)
+    recorded = ((rel, digest) for rel, digest in ledger.sddm_files.get(name, ()) if rel not in shipped)
+    return sorted({rel for rel, _ in sddm_in_place(ctx, name, recorded)})
+
+
 def sddm_copy_state(ctx: Context, theme: Theme, ledger: Ledger) -> str:
     """How the system's copy of the theme's login screen compares with what the theme ships now:
-    'same', 'missing', or 'differs'; 'same' too when there is nothing the tool would copy.
+    'same', 'missing', 'differs', or 'leftovers' (the same, but for files of an earlier copy);
+    'same' too when there is nothing the tool would copy.
 
     The copy has one name for a theme and all its variants, so it goes on showing the last variant
-    copied until the command is run again. Files only the copy has do not count: cp leaves them.
+    copied until the command is run again.
     """
     name = theme.manifest.sddm_theme
     source = sddm_source(ctx, theme)
@@ -1335,17 +1373,14 @@ def sddm_copy_state(ctx: Context, theme: Theme, ledger: Ledger) -> str:
     target = ctx.system_path(f"{SDDM_THEMES_DIR}/{name}")
     if not target.is_dir():
         return "missing"
-    # Links are followed, as cp -L does: a merged view is made of them.
-    for current, _, filenames in os.walk(source, followlinks=True):
-        for filename in filenames:
-            shipped = Path(current) / filename
-            copied = target / shipped.relative_to(source)
-            try:
-                if not copied.is_file() or sha256_file(copied) != sha256_file(shipped):
-                    return "differs"
-            except OSError:
+    for rel, shipped in sddm_shipped(source).items():
+        copied = target / rel
+        try:
+            if not copied.is_file() or sha256_file(copied) != sha256_file(shipped):
                 return "differs"
-    return "same"
+        except OSError:
+            return "differs"
+    return "leftovers" if sddm_leftovers(ctx, theme, ledger) else "same"
 
 
 def system_commands(ctx: Context, theme: Theme, ledger: Ledger) -> list[str]:
@@ -1359,7 +1394,10 @@ def system_commands(ctx: Context, theme: Theme, ledger: Ledger) -> list[str]:
         return []
     commands = []
     source = sddm_source(ctx, theme)
-    if sddm_copy_state(ctx, theme, ledger) != "same":
+    leftovers = sddm_leftovers(ctx, theme, ledger)
+    if leftovers:               # first: a file may be where the copy needs a directory
+        commands.append("sudo rm -f " + " ".join(shlex.quote(f"{SDDM_THEMES_DIR}/{name}/{rel}") for rel in leftovers))
+    if sddm_copy_state(ctx, theme, ledger) in ("missing", "differs"):
         # -L: a merged view is made of symlinks.
         commands.append(f"sudo cp -rTL {shlex.quote(str(source))} {shlex.quote(f'{SDDM_THEMES_DIR}/{name}')}")
     if effective_sddm_theme(ctx) != name:
@@ -2150,6 +2188,8 @@ class ApplyRun:
                                 f"makes sway reject it. Run this first: {PROG} build {self.theme.qualified}") from None
         try:
             if not self.dry:
+                if self.old is not None:    # a copy made by hand, or before the ledger kept a list
+                    self._remember_sddm_files(self.old, printed=False)
                 self.theme = refresh_view(self.ctx, self.theme, self.log)
                 self.ledger.skipped = self.probe.skipped()
             for step in self.options.steps():
@@ -2433,14 +2473,16 @@ class ApplyRun:
             self.log.warn(f"{SDDM_THEMES_DIR}/{name} was there before {PROG}, so no command copies the theme's "
                           f"sddm/{name} over it; give the theme's login screen a name of its own")
         commands = system_commands(self.ctx, self.theme, self.ledger)
+        if not self.dry:
+            if commands:
+                self._remember_sddm_theme()
+            self._remember_sddm_files(self.theme, printed=True)
         if not commands:
             print("no system steps pending for this theme")
             return
         print(f"Run these by hand ({PROG} never runs them):")
         for command in commands:
             print(f"  {command}")
-        if not self.dry:
-            self._remember_sddm_theme()
         self.log.event("system.print", theme=self.theme.qualified)
 
     # -- helpers -------------------------------------------------------------
@@ -2505,6 +2547,22 @@ class ApplyRun:
             return
         self.ledger.sddm_themes[name] = sddm_theme_before(self.ctx, self.ledger, name)
         self.ledger.save()
+
+    def _remember_sddm_files(self, theme: Theme, printed: bool) -> None:
+        """Record what `theme` puts in the system's login screen theme directory, on top of what earlier
+        ones put there: all it ships when its copy command is `printed`, which is also when files that
+        are no longer there are forgotten; else only what is there of it."""
+        name = theme.manifest.sddm_theme
+        source = sddm_source(self.ctx, theme)
+        if source is None or self.ledger.sddm_themes.get(name) != "absent":
+            return
+        # A view not yet brought up to date may hold a link to a file the theme has dropped since.
+        shipped = {(rel, sha256_file(path)) for rel, path in sddm_shipped(source).items() if path.is_file()}
+        known = {(rel, digest) for rel, digest in self.ledger.sddm_files.get(name, ())}
+        files = sddm_in_place(self.ctx, name, known) | shipped if printed else known | sddm_in_place(self.ctx, name, shipped)
+        if files != known:
+            self.ledger.sddm_files[name] = sorted(map(list, files))
+            self.ledger.save()
 
     def _active_target(self, theme: Theme) -> str:
         """The `active` link's target: `<set>/<theme>` for a theme read in place, else its view's path."""
@@ -2818,7 +2876,8 @@ def _system_status(ctx: Context, theme: Theme | None, ledger: Ledger) -> str:
         return f"sddm_theme '{wanted}' in sync"
     why = [f"effective: {effective or 'none'}"] if effective != wanted else []
     if copy != "same":
-        why.append(f"{SDDM_THEMES_DIR}/{wanted} is " + ("missing" if copy == "missing" else "not this theme's current one"))
+        why.append(f"{SDDM_THEMES_DIR}/{wanted} " + {"missing": "is missing", "differs": "is not this theme's current one",
+                                                     "leftovers": "has files of an earlier copy that this theme does not ship"}[copy])
     return (f"PENDING sddm_theme '{wanted}' ({'; '.join(why)}); "
             f"run: {PROG} apply {theme.qualified} --system --only system")
 

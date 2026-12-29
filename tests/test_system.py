@@ -1,5 +1,7 @@
 """The login screen (sddm) step: printed, never run, and only when the effective theme differs."""
 
+import json
+import os
 import shutil
 import unittest
 
@@ -61,6 +63,96 @@ class SystemStepTests(SystemCase):
         self.install_login_screen("alpha")
         self.assertIn("in sync", self.system_line())
         self.assertNotIn("rerun with --system", self.ctl("apply", "child").stdout)
+
+    def test_a_switch_names_the_files_the_last_variant_left_over_and_no_others(self):
+        self.make_child()
+        self.write(self.themes / "demo/child/sddm/alpha/fonts/Own face.ttf", "font\n")
+        installed = self.sysroot / "usr/share/sddm/themes/alpha"
+        self.ctl("apply", "child", "--system")
+        self.install_login_screen("alpha")
+        self.write(self.sysroot / "etc/sddm.conf.d/zz-sway-themectl.conf", "[Theme]\nCurrent=alpha\n")
+        self.write(installed / "theme.conf.user", "# the user's own, which sddm reads\n")
+        self.assertIn("in sync", self.system_line())
+        self.assertIn("rerun with --system", self.ctl("apply", "alpha").stdout)
+        self.assertIn("/usr/share/sddm/themes/alpha has files of an earlier copy that this theme does not ship", self.system_line())
+        remove = "  sudo rm -f '/usr/share/sddm/themes/alpha/fonts/Own face.ttf'\n"
+        for _ in range(2):          # printed again until it is run
+            result = self.ctl("apply", "alpha", "--system", "--only", "system").stdout
+            self.assertIn(remove, result)
+            self.assertNotIn("sudo cp", result)
+        (installed / "fonts/Own face.ttf").unlink()
+        self.assertIn("in sync", self.system_line())
+        self.assertIn("no system steps pending", self.ctl("apply", "alpha", "--system").stdout)
+        self.assertNotIn("sddm/themes/alpha/fonts", self.ctl("apply", "child", "--system").stdout)
+
+    def test_leftovers_are_removed_before_the_copy(self):
+        self.make_child()
+        self.write(self.themes / "demo/child/sddm/alpha/extra", "a file\n")
+        self.ctl("apply", "child", "--system")
+        self.install_login_screen("alpha")
+        self.write(self.themes / "demo/alpha/sddm/alpha/extra/more", "a directory of that name\n")
+        printed = self.ctl("apply", "alpha", "--system").stdout
+        self.assertLess(printed.index("sudo rm -f /usr/share/sddm/themes/alpha/extra\n"), printed.index("sudo cp -rTL"))
+
+    def test_a_file_of_the_users_own_with_a_leftovers_name_is_not_named(self):
+        self.make_child()
+        self.write(self.themes / "demo/child/sddm/alpha/background.jpg", "child's\n")
+        own = self.sysroot / "usr/share/sddm/themes/alpha/background.jpg"
+        self.ctl("apply", "alpha", "--system")
+        self.install_login_screen("alpha")
+        self.write(own, "the user's\n")
+        self.ctl("apply", "child", "--system")          # printed, and not run
+        self.assertNotIn("sudo rm", self.ctl("apply", "alpha", "--system").stdout)
+        self.ctl("apply", "child", "--system")
+        self.install_login_screen("alpha")
+        self.assertIn("sudo rm -f /usr/share/sddm/themes/alpha/background.jpg", self.ctl("apply", "alpha", "--system").stdout)
+        own.unlink()
+        self.write(own, "the user's\n")                  # after the command was run
+        self.assertNotIn("sudo rm", self.ctl("apply", "alpha", "--system").stdout)
+
+    def test_a_copy_repeated_by_hand_and_a_file_the_theme_dropped(self):
+        self.make_child()
+        shipped = self.themes / "demo/child/sddm/alpha"
+        self.write(shipped / "Own.qml", "// child\n")
+        self.ctl("apply", "child", "--system")
+        self.write(shipped / "New.qml", "// child, later\n")
+        self.ctl("apply", "child")
+        self.install_login_screen("alpha")               # the same command as before, from the shell's history
+        (shipped / "Own.qml").unlink()                   # the view still has a link to it
+        result = self.ctl("apply", "child", "--system")
+        self.assertIn("sudo rm -f /usr/share/sddm/themes/alpha/Own.qml\n", result.stdout)
+        self.assertIn("sudo rm -f /usr/share/sddm/themes/alpha/New.qml /usr/share/sddm/themes/alpha/Own.qml\n",
+                      self.ctl("apply", "alpha", "--system").stdout)
+
+    @unittest.skipIf(os.geteuid() == 0, "root reads everything")
+    def test_a_copy_that_cannot_be_read_is_no_error(self):
+        self.make_child()
+        self.write(self.themes / "demo/child/sddm/alpha/fonts/Own.ttf", "font\n")
+        self.ctl("apply", "child", "--system")
+        self.install_login_screen("alpha")
+        fonts = self.sysroot / "usr/share/sddm/themes/alpha/fonts"
+        fonts.chmod(0)
+        self.addCleanup(fonts.chmod, 0o755)
+        self.assertNotIn("sudo rm", self.ctl("apply", "alpha", "--system").stdout)
+        self.assertIn("system:", self.system_line())
+
+    def test_a_copy_made_before_the_tool_kept_a_list_is_recorded_at_the_switch(self):
+        self.make_child()
+        self.write(self.themes / "demo/child/sddm/alpha/Own.qml", "// child\n")
+        self.ctl("apply", "child", "--system")
+        self.install_login_screen("alpha")
+        self.write(self.sysroot / "etc/sddm.conf.d/zz-sway-themectl.conf", "[Theme]\nCurrent=alpha\n")
+        ledger = self.state / "ledger.json"
+        data = json.loads(ledger.read_text())
+        del data["sddm_files"]
+        ledger.write_text(json.dumps(data))
+        self.assertIn("sudo rm -f /usr/share/sddm/themes/alpha/Own.qml", self.ctl("apply", "alpha", "--system").stdout)
+
+    def test_a_dry_run_records_no_files(self):
+        self.ctl("apply", "alpha")
+        before = (self.state / "ledger.json").read_text()
+        self.assertIn("sudo cp -rTL", self.ctl("apply", "alpha", "--system", "--dry-run").stdout)
+        self.assertEqual((self.state / "ledger.json").read_text(), before)
 
     def test_status_reports_pending_and_in_sync(self):
         self.ctl("apply", "alpha")
